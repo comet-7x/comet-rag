@@ -401,10 +401,18 @@ class DocxParser:
             _grp_text = ""
             _grp_fmt = None
 
+        def _flush_field_result() -> None:
+            nonlocal _field_text, _field_fmt
+            if _field_text:
+                elems.append((_field_text, _field_fmt or _PLAIN, _field_url or None))
+            _field_text = ""
+            _field_fmt = None
+
         for c in self._iter_inner_content(paragraph):
             # Equation element
             if not isinstance(c, (Run, Hyperlink)):
                 _flush()
+                _flush_field_result()
                 latex = self._convert_omath(c)
                 if latex:
                     elems.append(_EqSeg(latex=latex))
@@ -416,6 +424,7 @@ class DocxParser:
                 # Keep only external URLs; skip internal anchors (TOC noise)
                 url = address if (address and "://" in address) else None
                 _flush()
+                _flush_field_result()
                 for h_run in c.runs:
                     if _is_hidden_run(h_run):
                         continue
@@ -440,14 +449,9 @@ class DocxParser:
                 elif fld_type == "separate":
                     _field_phase = "result"
                 elif fld_type == "end":
-                    if _field_text.strip():
-                        elems.append(
-                            (_field_text, _field_fmt or _PLAIN, _field_url or None)
-                        )
+                    _flush_field_result()
                     _field_in = False
                     _field_phase = _field_url = None
-                    _field_text = ""
-                    _field_fmt = None
                 continue  # fldChar runs carry no displayable text
 
             # instrText: extract HYPERLINK url
@@ -463,16 +467,16 @@ class DocxParser:
             if _field_in and _field_phase == "instr":
                 continue
 
+            # Hidden run
+            if _is_hidden_run(c):
+                continue
+
             # Accumulate field result display text
             if _field_in and _field_phase == "result":
                 if c._element.find(f"{{{_W}}}t") is not None:
                     _field_text += c.text or ""
                     if _field_fmt is None:
                         _field_fmt = _get_run_fmt(c)
-                continue
-
-            # Hidden run
-            if _is_hidden_run(c):
                 continue
 
             # Footnote reference
@@ -500,8 +504,7 @@ class DocxParser:
                 _grp_text = text
 
         # 损坏的Word字段可能没有end；保住已经出现的显示结果，不输出字段指令。
-        if _field_in and _field_phase == "result" and _field_text:
-            elems.append((_field_text, _field_fmt or _PLAIN, _field_url or None))
+        _flush_field_result()
         _flush()
         return _merge_segs(elems)
 
@@ -1074,10 +1077,26 @@ class DocxParser:
 
     def _is_caption(self, element: Any) -> bool:
         """Detect Word captions: they contain a SEQ field instruction."""
-        for instr in element.findall(f".//{{{_W}}}instrText"):
-            if instr.text and re.match(r"\s*SEQ\s", instr.text, re.IGNORECASE):
-                return True
-        return False
+        # 同一指令可能分布在多个 run；跨字段拼接则会把另一个字段的锚点识别成 SEQ。
+        instructions: list[list[str]] = [[]]
+        boundary = f"{{{_W}}}fldChar"
+        for part in element.iter(boundary, f"{{{_W}}}instrText"):
+            if part.tag != boundary:
+                instructions[-1].append(part.text or "")
+                continue
+            kind = part.get(f"{{{_W}}}fldCharType")
+            if kind == "begin":
+                instructions.append([])
+            elif kind in ("separate", "end"):
+                if re.match(r"\s*SEQ\s", "".join(instructions[-1]), re.IGNORECASE):
+                    return True
+                instructions[-1].clear()
+                if kind == "end" and len(instructions) > 1:
+                    instructions.pop()
+        return any(
+            re.match(r"\s*SEQ\s", "".join(parts), re.IGNORECASE)
+            for parts in instructions
+        )
 
     def _add_headers_footers(self) -> None:
         """Append header and footer text blocks for each document section."""

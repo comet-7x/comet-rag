@@ -417,6 +417,6 @@ with zipfile.ZipFile("your_file.docx") as z:
 
 列表属性按Word命名空间URI读取，不要求来源声明`w`前缀；默认命名空间的普通段落
 和编号段落均可解析。段落末尾缺字段end时保留已出现的显示结果，不输出指令文字。
-题注只匹配SEQ指令token，REF/NOTEREF中包含SEQ的锚点不当作题注。生成XML回归见
+字段结果保留文字、公式与超链接的 XML 顺序，隐藏 run 不进入输出。题注按字段边界拼接分散在多个 run 的指令，再匹配 SEQ token；REF/NOTEREF 中包含 SEQ 的锚点不当作题注。生成XML回归见
 `tests/unit/engines/test_docx_valid_input_edges.py`；既有快照未重生成。该修复不扩展
 文本框、嵌套表或二进制OLE支持，也不声称完整嵌套字段状态机。

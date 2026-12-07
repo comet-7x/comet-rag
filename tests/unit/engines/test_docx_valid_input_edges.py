@@ -36,14 +36,15 @@ def test_default_word_namespace_does_not_require_a_w_prefix(numbered):
     assert "Visible text" in parse(doc).text
 
 
-def field(paragraph, instruction: str, *, closed=True):
+def field(paragraph, instruction: str | tuple[str, ...], *, closed=True):
     for kind in ("begin",):
         element = OxmlElement("w:fldChar")
         element.set(qn("w:fldCharType"), kind)
         paragraph.add_run()._r.append(element)
-    command = OxmlElement("w:instrText")
-    command.text = instruction
-    paragraph.add_run()._r.append(command)
+    for fragment in (instruction,) if isinstance(instruction, str) else instruction:
+        command = OxmlElement("w:instrText")
+        command.text = fragment
+        paragraph.add_run()._r.append(command)
     separate = OxmlElement("w:fldChar")
     separate.set(qn("w:fldCharType"), "separate")
     paragraph.add_run()._r.append(separate)
@@ -72,6 +73,8 @@ def test_unclosed_field_preserves_visible_result_and_later_text_without_instruct
         ("REF _RefSEQ_ \\r", False),
         ("NOTEREF SEQ_anchor", False),
         ("SEQ_UNKNOWN label", False),
+        (("REF ", "SEQ anchor"), False),
+        (("S", "EQ Figure"), True),
     ],
 )
 def test_caption_requires_a_seq_instruction_token(instruction, caption):
@@ -81,3 +84,33 @@ def test_caption_requires_a_seq_instruction_token(instruction, caption):
     blocks = parse(doc).blocks
     assert len(blocks) == 1
     assert (blocks[0]["type"] == "caption") is caption
+
+
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("kind", ["equation", "hyperlink"])
+def test_visible_field_segments_keep_xml_order_and_skip_hidden_text(kind, closed):
+    doc = Document()
+    paragraph = doc.add_paragraph()
+    field(paragraph, "REF anchor", closed=False)
+    paragraph.add_run("internal").font.hidden = True
+    if kind == "equation":
+        math = OxmlElement("m:oMath")
+        math_run = OxmlElement("m:r")
+        math_text = OxmlElement("m:t")
+        math_text.text = "x"
+        math_run.append(math_text)
+        math.append(math_run)
+        paragraph._p.append(math)
+        middle = "$x$"
+    else:
+        hyperlink = OxmlElement("w:hyperlink")
+        hyperlink.set(qn("w:anchor"), "target")
+        hyperlink.append(paragraph.add_run("LINK")._r)
+        paragraph._p.append(hyperlink)
+        middle = "LINK"
+    paragraph.add_run("TAIL")
+    if closed:
+        end = OxmlElement("w:fldChar")
+        end.set(qn("w:fldCharType"), "end")
+        paragraph.add_run()._r.append(end)
+    assert parse(doc).text == f"VISIBLE-FIELD-RESULT{middle}TAIL"
