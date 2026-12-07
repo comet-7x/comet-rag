@@ -191,6 +191,8 @@ class Chunk:
 | `file_type` | `str` | 如 `"docx"` |
 | `total_chunks` | `int` | 该文件产生的 chunk 总数 |
 | `chunk_index` | `int` | 当前 chunk 的序号（从 0 开始） |
+| `chunk_start` | `int` | 在规范 Markdown 中的起始字符位置（旧 Hook 可能缺失） |
+| `chunk_end` | `int` | 在规范 Markdown 中的结束字符位置（左闭右开） |
 
 ---
 
@@ -199,17 +201,19 @@ class Chunk:
 Pipeline 内部通过 `PipelineHooks` 注册表分发处理逻辑。增加新格式只需注册两个 hook：
 
 - **extractor**：`(LoadedResource, PipelineConfig) → ExtractedDocument`，负责把文件映射为通用提取结果
-- **chunker**（可选）：`(str, PipelineConfig) → list[str]`，自定义分块策略；不注册则回退到 `TextChunker`
+- **document_chunker**（可选）：`(NormalizedDocument, PipelineConfig) → list[ChunkDraft]`，自定义分块策略；不注册则回退到 `RecursiveChunker`
 
-所有提取结果都会在进入 Chunker 前经过统一的 `MarkdownDocumentNormalizer`。
+所有提取结果都会在进入文档级 Strategy 前经过统一的 `MarkdownDocumentNormalizer`；
+原子 Chunker 只接收 Strategy 选择出的 Markdown 字符串。
 
 > 两个 hook 都接收完整的 `PipelineConfig`，而不是散装的 `chunk_size` / `chunk_overlap`。
 > 这样新增格式专属配置（如 `config.docx`）时无需改动 hook 签名。
 
 ```python
 from comet_rag.loaders import LoadedResource
+from comet_rag.engines.chunkers import ChunkDraft, RecursiveChunker
 from comet_rag.engines.pipelines import PipelineConfig, PipelineHooks
-from comet_rag.ports import ExtractedDocument
+from comet_rag.ports import ExtractedDocument, NormalizedDocument
 
 
 # 注册纯文本 extractor
@@ -222,7 +226,7 @@ def extract_plaintext(
     )
 
 
-# 注册 Markdown extractor（可复用 TextChunker）
+# 注册 Markdown extractor
 @PipelineHooks.extractor("md", "mdx")
 def extract_markdown(
     loader_content: LoadedResource, config: PipelineConfig
@@ -232,13 +236,20 @@ def extract_markdown(
     )
 
 
-# 为 markdown 注册专用 chunker
-@PipelineHooks.chunker("md", "mdx")
-def chunk_markdown(text: str, config: PipelineConfig) -> list[str]:
-    from comet_rag.engines.chunkers.text_chunker import MdxChunker
-
-    return MdxChunker(config.chunk_size, config.chunk_overlap).chunk(text)
+# 为 markdown 注册文档级 chunker
+@PipelineHooks.document_chunker("md", "mdx")
+def chunk_markdown(
+    document: NormalizedDocument, config: PipelineConfig
+) -> list[ChunkDraft]:
+    return RecursiveChunker(
+        config.chunk_size,
+        config.chunk_overlap,
+    ).split(document.markdown)
 ```
+
+旧 `PipelineHooks.chunker(str, config) -> list[str]` 仍可运行，但会发出
+`DeprecationWarning`，且无法提供可信的字符位置；请在 0.3.0 前迁移到
+`document_chunker`。
 
 注册之后，`Pipeline` 无需任何修改即可处理这些格式：
 
@@ -384,23 +395,54 @@ text = DocxCleaner(
 ### Chunker
 
 ```python
-from comet_rag.engines.chunkers.text_chunker import DocxChunker, TextChunker, MdxChunker
+from comet_rag.engines.chunkers import (
+    FixedSizeChunker,
+    RecursiveChunker,
+    code_profile,
+)
 
-chunks = DocxChunker(chunk_size=1500, chunk_overlap=150).chunk(text)
+# 无自然边界的确定性切分
+fixed = FixedSizeChunker(chunk_size=1000, chunk_overlap=100)
+
+# 段落 → 换行 → 空格 → 字符的递归切分
+recursive = RecursiveChunker(chunk_size=1000, chunk_overlap=100)
+
+# Rust 只是一组参数画像，返回的仍然是 RecursiveChunker
+rust = RecursiveChunker.from_profile(
+    code_profile("rs", chunk_size=1200, chunk_overlap=120)
+)
+
+drafts = rust.split(text)
+print(drafts[0].start_char, drafts[0].end_char)
+
+# 只需要文本时返回 list[str]
+chunks = rust.chunk(text)
 ```
 
-可用 Chunker 汇总：
+新策略汇总：
 
-| 类名 | 适用格式 | 默认 size/overlap |
-|------|---------|------------------|
-| `TextChunker` | TXT | 1500 / 150 |
-| `DocxChunker` | DOCX | 2500 / 250 |
-| `MdxChunker` | MD/MDX | 3000 / 300 |
-| `PythonChunker` | .py | 1500 / 150 |
-| `TypeScriptChunker` | .ts | 1500 / 150 |
-| `CsvChunker` | .csv | 1200 / 100 |
-| `JsonChunker` | .json | 2000 / 200 |
-| `XmlChunker` | .xml | 2500 / 250 |
+| 类名 | 用途 | 默认 size/overlap |
+|------|------|------------------|
+| `FixedSizeChunker` | 按长度预算硬切，也是超长单元的最终兜底 | 1000 / 0 |
+| `RecursiveChunker` | 使用可配置 separator profile 递归切分 | 1000 / 0 |
+
+`code_language` 支持 `py`、`ts`、`js`、`java`、`c`、`cpp`、`go`、`php`、`r`、
+`rust` 和 `html`；也接受 `python`、`typescript`、`javascript`、`c++`、`.py`
+和 `.rs` 等别名。`code_profile()` 只返回参数数据，不创建新的 Chunker 类型。
+各 profile 的默认 `size/overlap` 为：
+
+| `code_language` | py | ts | js | java | c | cpp | go | php | r | rust | html |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 默认值 | 1500/150 | 1500/150 | 1200/100 | 2000/200 | 1000/100 | 1500/150 | 1000/100 | 1200/100 | 1000/100 | 1500/150 | 1500/200 |
+
+`chunk_size` 和 `chunk_overlap` 使用同一个 `length_function`；默认为
+`len`，单位是 Unicode code point。需要 token 或字节预算时由调用方注入计数函数，
+engines 不强绑 tokenizer 依赖。`chunk_overlap` 是上限目标：递归策略优先
+保留完整语义单元，因此实际 overlap 可以更小，可通过相邻块的
+`start_char/end_char` 直接观察。
+
+文本、DOCX、Markdown、CSV、JSON、XML 和代码语言差异都由 `ChunkProfile` 表达；
+运行时只有 `FixedSizeChunker`、`RecursiveChunker` 及未来真正具有不同算法的 Chunker。
 
 ---
 
@@ -408,10 +450,10 @@ chunks = DocxChunker(chunk_size=1500, chunk_overlap=150).chunk(text)
 
 | 格式 | 扩展名 | Extractor | Chunker |
 |------|--------|-----------|---------|
-| Word 文档 | `.docx` `.doc` | ✅ 内置 | ✅ `DocxChunker` |
-| 纯文本 | `.txt` | 需自定义注册 | 回退 `TextChunker` |
+| Word 文档 | `.docx` `.doc` | ✅ 内置 | ✅ `RecursiveChunker` |
+| 纯文本 | `.txt` | 需自定义注册 | 回退 `RecursiveChunker` |
 | Markdown | `.md` | 需自定义注册 | 需自定义注册 |
-| PDF | `.pdf` | ✅ 外部 MinerU；服务自动装配，纯库显式注册 | 回退 `TextChunker` |
+| PDF | `.pdf` | ✅ 外部 MinerU；服务自动装配，纯库显式注册 | 回退 `RecursiveChunker` |
 | CSV | `.csv` | 待实现 | — |
 | 代码文件 | `.py` `.ts` 等 | 待实现 | Chunker 已就绪 |
 

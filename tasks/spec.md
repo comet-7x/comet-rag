@@ -61,6 +61,10 @@ M1、M2 与 M2 后 P1 已完成并具备单元、契约、集成、端到端和�
 M3-T8 已完成真实混合链路、E2E、固定样本基准、文档和本地出口质量门，PR #55
 已面向 `develop` 创建。当前下一项为完成 AI Bot 增量评审。
 
+### 分块契约
+
+库 Pipeline 和任务入库共用切分与物化规则。FixedSizeChunker 和 RecursiveChunker 接收文本，格式和语言差异由参数画像表达。ChunkDraft 保存文本和可验证的位置；服务在物化时补充来源及索引 metadata。公开 API 的迁移示例见 [流水线用法](../docs/pipeline_usage.md)。
+
 ### 非目标（明确不做）
 
 - 前端 UI / 管理后台

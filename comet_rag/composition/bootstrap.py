@@ -513,9 +513,7 @@ def build_context(
             embedding_model=embedding_model,
             vector_store=vector_store,
             keyword_search=(
-                vector_store
-                if isinstance(vector_store, KeywordSearchPort)
-                else None
+                vector_store if isinstance(vector_store, KeywordSearchPort) else None
             ),
             knowledge_base=knowledge_base,
             reranker=reranker,
@@ -536,6 +534,7 @@ def build_context(
             if mineru_extractor is not None
             else {}
         ),
+        max_chunk_context_bytes=config.limits.task_chunk_context_max_bytes,
         _extra_closers=[
             ingest_loader,
             *([mineru_extractor] if mineru_extractor is not None else []),
