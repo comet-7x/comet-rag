@@ -61,7 +61,7 @@ class ArqExecutor(StoreDrivenExecutor):
         #: 传进来的池归调用方管，我们不能替它关（worker 与 executor 常共用一个池）
         self._owns_pool = pool is None
         self._pool_lock = asyncio.Lock()
-        self._pending_offset = 0
+        self._pending_before: tuple[datetime, str] | None = None
 
     # ── Redis 连接 ─────────────────────────────────────────────────────────
 
@@ -216,11 +216,15 @@ class ArqExecutor(StoreDrivenExecutor):
         """有界补投，轮转分页；返回成功 submit 数（含 Redis 去重），仅 worker 调用。"""
         if limit < 1:
             raise ValueError("limit 必须大于 0")
-        pending = await self._store.list_tasks(
-            status=TaskStatus.PENDING, limit=limit, offset=self._pending_offset
+        pending = await self._store.list_pending_before(
+            self._pending_before, limit=limit
         )
-        self._pending_offset = (
-            self._pending_offset + len(pending) if len(pending) == limit else 0
+        # 按不可变 (创建时间, ID) 倒序。第一页确定本轮上界，此后只向旧记录
+        # 前进；新增页首任务留给下一轮。每次 cron 最多读、投 limit 个。
+        self._pending_before = (
+            (pending[-1].created_at, pending[-1].task_id)
+            if len(pending) == limit
+            else None
         )
         delivered = 0
         for task in pending:

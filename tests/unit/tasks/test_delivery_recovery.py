@@ -342,3 +342,24 @@ async def test_reconciliation_never_delivers_terminal_tasks(status: TaskStatus) 
     await store.transition(task.task_id, status)
     assert await sweep(store, executor) == 0
     assert queue.jobs == {}
+
+
+@pytest.mark.parametrize("same_timestamp", [True, False])
+async def test_reconciliation_reaches_old_pending_under_continuous_inserts(
+    monkeypatch: pytest.MonkeyPatch, same_timestamp: bool
+) -> None:
+    store, queue = InMemoryTaskStore(), FakeQueue()
+    executor = executor_for(store, queue)
+    instant = Time.now()
+    monkeypatch.setattr(Time, "now", lambda: instant)
+    identifiers = iter(f"pending-{i:03}" for i in range(20))
+    monkeypatch.setattr("comet_rag.tasks.store.new_task_id", lambda: next(identifiers))
+    old = [await store.create("delivery-echo") for _ in range(3)]
+    # 即使每轮都新增一整页，也要越过已投递的页，并按正确道次补齐旧任务。
+    for _ in range(6):
+        if not same_timestamp:
+            instant += timedelta(seconds=1)
+        await store.create("delivery-echo")
+        assert await executor.reconcile_pending(limit=1) <= 1
+    delivered = {args[0]: lane for args, lane, _ in queue.jobs.values()}
+    assert all(delivered.get(task.task_id) == "cpu-queue" for task in old)
