@@ -159,3 +159,15 @@ def test_multiline_setext_spans_the_whole_paragraph() -> None:
         ((title, "Next"), markdown.index("## Next")),
     ]
     assert "".join(_texts(markdown)) == markdown
+
+
+@pytest.mark.parametrize("spaces", [1, 2, 3])
+def test_tab_stop_indented_code_keeps_character_spans(spaces: int) -> None:
+    markdown = " " * spaces + "\tcode\r\n---\r\nbody\r\n\r\nNext\r\n====\r\n"
+    blocks = MarkdownStructureAnalyzer().analyze(markdown)
+    next_start = markdown.index("Next")
+    assert [(b.heading_path, b.start_char, b.end_char) for b in blocks] == [
+        ((), 0, next_start),
+        (("Next",), next_start, len(markdown)),
+    ]
+    assert "".join(_texts(markdown)) == markdown

@@ -133,7 +133,9 @@ class MarkdownStructureAnalyzer:
                 container = True
                 continue
             # 引用或列表的惰性续行仍属原来的块。缩进代码也不能开启标题段落。
-            if container or (not paragraph and line.startswith(("    ", "\t"))):
+            if container or (
+                not paragraph and line[:4].expandtabs(4).startswith("    ")
+            ):
                 continue
             if not paragraph:
                 paragraph_start = starts[index]
