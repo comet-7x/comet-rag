@@ -409,10 +409,3 @@ def _default_document_chunk(
         config.chunk_overlap,
         separators=SEPARATORS_EN,
     ).split(document.markdown)
-
-
-@PipelineHooks.document_chunker("docx", "doc")
-def _document_chunk_docx(
-    document: NormalizedDocument, config: PipelineConfig
-) -> list[ChunkDraft]:
-    return _default_document_chunk(document, config)

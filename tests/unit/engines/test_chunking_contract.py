@@ -154,9 +154,7 @@ def test_legacy_adapter_rejects_invalid_results(bad_result: object) -> None:
 
 def test_document_chunker_registration_is_case_insensitive() -> None:
     @PipelineHooks.document_chunker("PDF")
-    def chunk(
-        document: NormalizedDocument, config: PipelineConfig
-    ) -> list[ChunkDraft]:
+    def chunk(document: NormalizedDocument, config: PipelineConfig) -> list[ChunkDraft]:
         return [ChunkDraft(text=document.markdown, ordinal=0)]
 
     assert PipelineHooks.get_document_chunker("pdf") is chunk
@@ -184,9 +182,7 @@ def test_document_chunker_snapshot_is_not_a_live_view() -> None:
     state = PipelineHooks.snapshot()
 
     @PipelineHooks.document_chunker("temporary")
-    def chunk(
-        document: NormalizedDocument, config: PipelineConfig
-    ) -> list[ChunkDraft]:
+    def chunk(document: NormalizedDocument, config: PipelineConfig) -> list[ChunkDraft]:
         return [ChunkDraft(text=document.markdown, ordinal=0)]
 
     PipelineHooks.restore(state)
@@ -200,3 +196,21 @@ def test_hooks_state_keeps_legacy_positional_constructor() -> None:
 
     assert state.async_extractors == {}
     assert state.document_chunkers == {}
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize("file_type", ["doc", "docx"])
+def test_explicit_legacy_docx_chunker_overrides_builtin(
+    file_type: str, isolated: bool
+) -> None:
+    registry = PipelineHooks.fork() if isolated else PipelineHooks
+
+    @registry.chunker(file_type)
+    def custom(text: str, config: PipelineConfig) -> list[str]:
+        return ["CUSTOM " + text]
+
+    with pytest.warns(DeprecationWarning, match="document_chunker"):
+        chunks = registry.get_document_chunker(file_type)(
+            NormalizedDocument("original"), PipelineConfig()
+        )
+    assert chunks == [ChunkDraft(text="CUSTOM original", ordinal=0)]
