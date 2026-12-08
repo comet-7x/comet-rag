@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
@@ -29,6 +32,8 @@ from comet_rag.ports import (
     SourceLoaderPort,
     VectorRecord,
 )
+from comet_rag.ports.document_store import RevisionDraft, RevisionKey
+from comet_rag.ports.published_index import PublishedIndex, physical_chunk_id
 from comet_rag.services.knowledge_base import KnowledgeBaseService
 from comet_rag.tasks import (
     LANE_CPU,
@@ -130,11 +135,15 @@ class IngestRunner:
         config: PipelineConfig | None = None,
         hooks: HookProvider | None = None,
         normalizer: DocumentNormalizationStrategy | None = None,
+        published_index: PublishedIndex | None = None,
+        pause_index_writes: bool = False,
         max_extracted_text_bytes_by_type: Mapping[str, int] | None = None,
     ) -> None:
         self._embedding_model = embedding_model
         self._vector_store = vector_store
         self._kb = knowledge_base
+        self._published = published_index
+        self._pause_writes = pause_index_writes
         self._loader = loader
         self._config = config or PipelineConfig()
         self._hooks = hooks or PipelineHooks
@@ -279,7 +288,12 @@ class IngestRunner:
         # 维度不符会被向量库拦下，但**同维度的不同模型**谁也拦不住 ——
         # 混用不报错、只是检索静默劣化，事后还分不清哪些 chunk 该重算。
         # 这两类都是确定性错误，刻意放在 _classify 之外让它们一次判死。
+        if self._pause_writes:
+            raise ValueError("索引切换窗口已暂停写入，启用写入后可重试")
         kb = await self._kb.resolve_for_ingest(request.kb_id)
+        revision = None
+        published = self._published
+        claim = ctx.claim_version
 
         try:
             await self._vector_store.aensure_collection(
@@ -288,9 +302,33 @@ class IngestRunner:
 
             # 旧版本有多少块 —— 用来算写完之后该清掉哪些尾巴。
             # **必须在写之前数**：写完之后新旧混在一起就分不出来了。
-            previous = await self._vector_store.acount(
-                request.kb_id, filter={"source_id": source_id}
-            )
+            previous = 0
+            if published is None:
+                previous = await self._vector_store.acount(
+                    request.kb_id, filter={"source_id": source_id}
+                )
+            else:
+                if claim is None:
+                    raise ValueError("发布需要有效认领")
+                if not isinstance(chunks, list):
+                    raise ValueError("发布需要完整的分块列表")
+                revision = RevisionKey(request.kb_id, source_id, uuid4().hex)
+                plan = hashlib.sha256(
+                    json.dumps(chunks, ensure_ascii=False).encode()
+                ).hexdigest()
+                await published.areserve_for_claim(
+                    RevisionDraft(
+                        revision,
+                        plan,
+                        0,
+                        len(chunks),
+                        request.source,
+                        file_type,
+                        metadata={"index_layout": "v1", "index_claim": claim},
+                        task_id=ctx.task_id,
+                    ),
+                    claim,
+                )
 
             base_metadata = {
                 **document_metadata,
@@ -301,6 +339,9 @@ class IngestRunner:
                 "file_type": file_type,
                 "total_chunks": len(chunks),
             }
+
+            if revision is not None:
+                base_metadata["document_revision"] = revision.revision_id
 
             window = self._config.embed_batch_size
             written = 0
@@ -314,7 +355,9 @@ class IngestRunner:
                 )
                 records = [
                     VectorRecord(
-                        id=compute_sha256(f"{source_id}:{start + offset}"),
+                        id=physical_chunk_id(revision, start + offset)
+                        if revision
+                        else compute_sha256(f"{source_id}:{start + offset}"),
                         text=text,
                         embedding=embedding,
                         metadata={**base_metadata, "chunk_index": start + offset},
@@ -323,7 +366,11 @@ class IngestRunner:
                         zip(batch, embeddings, strict=True)
                     )
                 ]
-                await self._vector_store.aupsert(request.kb_id, records)
+                acknowledged = await self._vector_store.aupsert(request.kb_id, records)
+                if revision is not None and acknowledged != [
+                    record.id for record in records
+                ]:
+                    raise RuntimeError("未确认全部版本物理块")
                 written += len(records)
                 await ctx.report(
                     progress=0.66 + 0.34 * written / max(len(chunks), 1),
@@ -332,7 +379,12 @@ class IngestRunner:
 
             # 新版本比旧的短时，清掉多出来的尾巴。
             # 必须先完成全部写入，失败时才能保留仍可用的旧版本。
-            await self._drop_stale_tail(request.kb_id, source_id, len(chunks), previous)
+            if published is not None and revision is not None and claim is not None:
+                await published.amark_ready(revision)
+            else:
+                await self._drop_stale_tail(
+                    request.kb_id, source_id, len(chunks), previous
+                )
         except Exception as exc:
             raise _classify(exc, "indexing") from exc
 
@@ -340,14 +392,19 @@ class IngestRunner:
             f"入库完成 kb={request.kb_id} source_id={source_id[:12]} chunks={written}"
         )
         # chunks 已经落进向量库，没必要继续占着任务表
-        await ctx.put(chunks=None)
+        # 版本发布在任务成功事务中完成。失败重试仍需要原 chunks。
+        if revision is None:
+            await ctx.put(chunks=None)
+        result = IngestOutcome(
+            kb_id=request.kb_id,
+            source_id=source_id,
+            file_type=file_type,
+            chunk_count=written,
+        ).to_dict()
+        if revision is not None:
+            result["index_revision"] = revision.revision_id
         return Done(
-            result=IngestOutcome(
-                kb_id=request.kb_id,
-                source_id=source_id,
-                file_type=file_type,
-                chunk_count=written,
-            ).to_dict(),
+            result=result,
             message=f"已入库 {written} 块",
         )
 

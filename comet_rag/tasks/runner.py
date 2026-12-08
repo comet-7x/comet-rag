@@ -86,10 +86,16 @@ class TaskContext:
         self.store = store
         self.task_id = task_id
         self.worker_id = worker_id
+        self._claim_version: int | None = None
         #: 本 worker 服务哪条道。None = 全都做（单进程部署），此时不会有移交。
         self.lane = lane
         self._hb_interval = heartbeat_interval
         self._last_beat = Time.now()
+
+    @property
+    def claim_version(self) -> int | None:
+        """本次成功认领的固定代际，供外部资源发布事务验证。"""
+        return self._claim_version
 
     async def snapshot(self) -> Task:
         """读当前任务快照（副本，改它不会影响库）。"""
