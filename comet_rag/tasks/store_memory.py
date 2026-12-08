@@ -59,6 +59,7 @@ class InMemoryTaskStore(TaskStore):
         *,
         bump: bool = True,
         stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ) -> Task:
         async with self._lock:
             current = self._tasks.get(task.task_id)
@@ -72,6 +73,14 @@ class InMemoryTaskStore(TaskStore):
                 beat = current.heartbeat_at or current.started_at or current.updated_at
                 if beat >= stale_before:
                     raise TaskLeaseLost(task.task_id)
+            if preserve_heartbeat:
+                task.heartbeat_at = current.heartbeat_at
+            elif (
+                not bump
+                and current.heartbeat_at is not None
+                and task.heartbeat_at is not None
+            ):
+                task.heartbeat_at = max(current.heartbeat_at, task.heartbeat_at)
             task.version = expected_version + 1 if bump else expected_version
             self._tasks[task.task_id] = _clone(task)
             return _clone(task)

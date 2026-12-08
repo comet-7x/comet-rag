@@ -76,10 +76,15 @@ class _BarrierStore(PostgresTaskStore):
         *,
         bump: bool = True,
         stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ):
         await self._barrier.wait()
         return await super()._save(
-            task, expected_version, bump=bump, stale_before=stale_before
+            task,
+            expected_version,
+            bump=bump,
+            stale_before=stale_before,
+            preserve_heartbeat=preserve_heartbeat,
         )
 
 

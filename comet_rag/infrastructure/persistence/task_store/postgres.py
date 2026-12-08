@@ -110,9 +110,16 @@ class PostgresTaskStore(TaskStore):
         *,
         bump: bool = True,
         stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ) -> Task:
         next_version = expected_version + 1 if bump else expected_version
         values = {**_to_columns(task), "version": next_version}
+        if preserve_heartbeat:
+            del values["heartbeat_at"]
+        elif not bump:
+            values["heartbeat_at"] = func.greatest(
+                TaskRow.heartbeat_at, task.heartbeat_at
+            )
 
         async with self._db.transaction() as session:
             # 比较与写入必须在同一条语句里。分成"先查后写"会留出窗口，
@@ -132,8 +139,11 @@ class PostgresTaskStore(TaskStore):
                     )
                     < stale_before
                 )
-            result = await session.execute(stmt)
-            if affected_rows(result) == 0:
+            # RETURNING 是本次条件写入的结果；提交后再读可能已经是下一次认领。
+            written = (
+                await session.execute(stmt.returning(TaskRow))
+            ).scalar_one_or_none()
+            if written is None:
                 # 没更新到：要么任务不存在，要么版本被别人改过。区分开来，
                 # 因为调用方对两者的处理完全不同（放弃 vs 重读后重试）。
                 current = await session.get(TaskRow, task.task_id)
@@ -145,8 +155,8 @@ class PostgresTaskStore(TaskStore):
                     f"任务 {task.task_id} 版本 {current.version} ≠ 期望 {expected_version}"
                 )
 
-        task.version = next_version
-        return await self.require(task.task_id)
+            task.version = next_version
+            return _to_task(written)
 
     async def _remove(self, task_id: str) -> bool:
         async with self._db.transaction() as session:

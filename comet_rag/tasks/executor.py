@@ -72,7 +72,10 @@ class StoreDrivenExecutor(TaskExecutor):
         self._store = store
         self._timeout = default_timeout
         self._backoff = retry_backoff
-        self._worker_id = worker_id or f"{worker_prefix}-{uuid.uuid4().hex[:6]}"
+        # 显式名称也是标签。每个实例使用独立身份，移交退还 attempts 后仍能区分两个进程。
+        # PostgreSQL 的 worker_id 列最多容纳 128 个字符。
+        label = worker_id or worker_prefix
+        self._worker_id = f"{label[:95]}-{uuid.uuid4().hex}"
         #: 本实例服务哪条负载道。None = 全都做（单进程），此时永远不会有移交。
         self._lane = lane
         #: 本实例正在执行的任务。关停时要把它们排干，否则会留下 RUNNING 僵尸。
@@ -83,6 +86,7 @@ class StoreDrivenExecutor(TaskExecutor):
 
     @property
     def worker_id(self) -> str:
+        """落库的实例身份。构造参数 worker_id 提供可读前缀，不要求跨进程唯一。"""
         return self._worker_id
 
     @property
@@ -103,9 +107,6 @@ class StoreDrivenExecutor(TaskExecutor):
         self, task_id: str, *, expected_version: int | None = None
     ) -> None:
         """队列适配器可绑定投递版本；旧消息不能认领新一轮 PENDING。"""
-        #: 是否已经把任务"认领"下来（成功迁到 RUNNING）。认领之后的每一次
-        #: 写入都要先过 `_still_mine` 这道栅栏，见那里的说明。
-        claimed = False
         claim: _Claim | None = None
         try:
             # 排队期间可能已被取消/删除/被别的 worker 抢走，进来先复查
@@ -115,6 +116,13 @@ class StoreDrivenExecutor(TaskExecutor):
             if expected_version is not None and task.version != expected_version:
                 return
             runner = get_runner(task.kind)  # 未注册的 kind 直接走失败分支
+            next_claim = _Claim(attempts=task.attempts + 1)
+
+            def record_claim() -> None:
+                nonlocal claim
+                claim = next_claim
+                self._inflight[task_id] = next_claim
+
             try:
                 # **认领必须是原子的**：带上刚读到的版本号，谁先写谁赢。
                 #
@@ -123,9 +131,10 @@ class StoreDrivenExecutor(TaskExecutor):
                 # 自迁移，而 `_cas` 对没传版本号的冲突会重读重试 —— 于是后到的
                 # 那个会把先到者的 `worker_id` 覆盖掉，围栏（`_still_mine`）
                 # 反过来把**真正在跑的那个**挡在门外，同一份活跑两遍。
-                await self._store.transition(
+                await self._store._transition_guarded(
                     task_id,
                     TaskStatus.RUNNING,
+                    on_committed=record_claim,
                     expected_version=task.version,
                     attempts=task.attempts + 1,
                     worker_id=self._worker_id,
@@ -133,14 +142,13 @@ class StoreDrivenExecutor(TaskExecutor):
                     message="执行中",
                 )
             except VersionConflict:
+                if claim is not None:
+                    raise
                 # 别人抢先了。这不是错误，更不能走 `_mark_failed` ——
-                # 那时 claimed 还是 False，围栏不生效，会把一条正被别人正常
+                # 那时尚未认领，围栏不生效，会把一条正被别人正常
                 # 执行的任务判死。
                 logger.info("任务 %s 已被其他 worker 认领，本次放弃", task_id)
                 return
-            claimed = True
-            claim = _Claim(attempts=task.attempts + 1)
-            self._inflight[task_id] = claim
             ctx = TaskContext(
                 self._store,
                 task_id,
@@ -157,14 +165,18 @@ class StoreDrivenExecutor(TaskExecutor):
             await self._finish(task_id, outcome, claim=claim)
         except asyncio.CancelledError:
             # 已经在被取消的协程里再 await 是不可靠的，把收尾工作甩给独立协程
-            self._detach(self._mark_cancelled(task_id, claimed=claimed, claim=claim))
+            self._detach(
+                self._mark_cancelled(task_id, claimed=claim is not None, claim=claim)
+            )
             raise
         except TaskCancelled:
-            await self._mark_cancelled(task_id, claimed=claimed, claim=claim)
+            await self._mark_cancelled(task_id, claimed=claim is not None, claim=claim)
         except TaskLeaseLost:
             logger.warning("任务 %s 已失去租约，停止本次执行", task_id)
         except Exception as exc:  # noqa: BLE001 —— runner 的任何异常都在这里收口
-            await self._mark_failed(task_id, exc, claimed=claimed, claim=claim)
+            await self._mark_failed(
+                task_id, exc, claimed=claim is not None, claim=claim
+            )
         finally:
             # 旧执行尝试退出不能摘掉同实例刚接手的新尝试。
             if claim is not None and self._inflight.get(task_id) is claim:
@@ -424,7 +436,7 @@ class StoreDrivenExecutor(TaskExecutor):
         """取消请求的**状态侧**受理，两种执行器完全一致。
 
         跨进程时这就是取消的全部——`asyncio.Task.cancel()` 传不过进程边界，
-        只能靠 runner 在 `ctx.checkpoint()` 里看见 CANCELLING 自己退出。
+        消费端通过 runner 的 checkpoint 或后台续租观察 CANCELLING，再结束执行。
         进程内实现在此之上还会补一刀本地 cancel，让卡在长 await 上的 runner
         立刻醒过来。
         """

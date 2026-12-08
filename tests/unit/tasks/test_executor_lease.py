@@ -61,14 +61,13 @@ async def test_long_stage_keeps_lease_without_checkpoints(
         unregister("lease-long-stage")
 
 
-@pytest.mark.parametrize(
-    ("worker_id", "attempts"), [("replacement", 1), ("lease-worker", 2)]
-)
+@pytest.mark.parametrize(("same_worker", "attempts"), [(False, 1), (True, 2)])
 async def test_takeover_stops_old_runner_without_changing_new_owner(
-    worker_id: str, attempts: int
+    same_worker: bool, attempts: int
 ) -> None:
     store = InMemoryTaskStore()
     executor = InProcessExecutor(store, worker_id="lease-worker")
+    worker_id = executor.worker_id if same_worker else "replacement"
     executor._heartbeat_interval = 0.005
     started, stopped = asyncio.Event(), asyncio.Event()
 

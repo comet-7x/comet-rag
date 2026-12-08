@@ -25,19 +25,174 @@ import pytest
 
 from comet_rag.core.time import Time
 from comet_rag.tasks import (
+    InProcessExecutor,
     InvalidTransition,
     Task,
     TaskBusy,
+    TaskContext,
     TaskError,
+    TaskEvent,
     TaskNotFound,
     TaskStatus,
     TaskStore,
     VersionConflict,
 )
+from comet_rag.tasks.runner import Done, register, unregister
 from comet_rag.tasks.store import TaskLeaseLost
 
 
 class TaskStoreContract:
+    @pytest.mark.parametrize("successor", [None, "same-instance", "same-label"])
+    async def test_claim_event_failure_only_finishes_its_own_claim(
+        self, store: TaskStore, monkeypatch: pytest.MonkeyPatch, successor: str | None
+    ) -> None:
+        old = InProcessExecutor(store, worker_id="shared")
+        new = (
+            old
+            if successor == "same-instance"
+            else InProcessExecutor(store, worker_id="shared")
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+        called = 0
+
+        @register("partial-claim")
+        async def runner(ctx: TaskContext) -> Done:
+            nonlocal called
+            called += 1
+            entered.set()
+            await release.wait()
+            return Done(result="successor")
+
+        task = await store.create("partial-claim")
+        append = store._append_event
+        next_job: asyncio.Task[None] | None = None
+        armed = True
+
+        async def fail_once(
+            task_id: str,
+            type: str,
+            message: str = "",
+            data: dict[str, Any] | None = None,
+        ) -> TaskEvent:
+            nonlocal next_job, armed
+            if (
+                armed
+                and type == "transition"
+                and data is not None
+                and data["to"] == "running"
+            ):
+                armed = False
+                if successor is not None:
+                    await store.transition(task_id, TaskStatus.PENDING, attempts=0)
+                    next_job = asyncio.create_task(new.execute(task_id))
+                    await asyncio.wait_for(entered.wait(), 2)
+                raise OSError("claim event failed")
+            return await append(task_id, type, message, data)
+
+        monkeypatch.setattr(store, "_append_event", fail_once)
+        try:
+            await old.execute(task.task_id)
+            latest = await store.require(task.task_id)
+            if successor is None:
+                assert called == 0
+                assert latest.status is TaskStatus.FAILED
+                assert (
+                    latest.error is not None
+                    and latest.error.message == "claim event failed"
+                )
+                assert (await store.events(task.task_id))[-1].data["to"] == "failed"
+            else:
+                assert called == 1 and latest.status is TaskStatus.RUNNING
+                release.set()
+                assert next_job is not None
+                await next_job
+                assert (await store.require(task.task_id)).result == "successor"
+        finally:
+            release.set()
+            if next_job is not None:
+                await next_job
+            await old.shutdown()
+            if new is not old:
+                await new.shutdown()
+            unregister("partial-claim")
+
+    async def test_plain_worker_id_from_legacy_task_can_be_reclaimed(
+        self, store: TaskStore
+    ) -> None:
+        task = await store.create(
+            "legacy-owner", max_attempts=2, context={"business": "untouched"}
+        )
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="named", attempts=1
+        )
+        await store.update(task.task_id, heartbeat_at=Time.now() - timedelta(minutes=5))
+        executor = InProcessExecutor(store, worker_id="named")
+
+        @register("legacy-owner")
+        async def finish(ctx: TaskContext) -> Done:
+            assert (await ctx.snapshot()).context == {"business": "untouched"}
+            return Done(result="recovered")
+
+        try:
+            assert await store.sweep_stale(timedelta(seconds=90)) == [task.task_id]
+            await executor.execute(task.task_id)
+            done = await store.require(task.task_id)
+            assert done.status is TaskStatus.SUCCEEDED and done.result == "recovered"
+            assert done.attempts == 2 and done.worker_id == executor.worker_id
+            assert done.context == {"business": "untouched"}
+        finally:
+            await executor.shutdown()
+            unregister("legacy-owner")
+
+    async def test_progress_save_preserves_renewal_after_its_read(
+        self, store: TaskStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        task = await store.create("progress-race", max_attempts=2)
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="live", attempts=1
+        )
+        stale = await store.update(
+            task.task_id, heartbeat_at=Time.now() - timedelta(minutes=2)
+        )
+        save = store._save
+        renewed = None
+
+        async def interleave(
+            candidate: Task, expected_version: int, **kwargs: Any
+        ) -> Task:
+            nonlocal renewed
+            if candidate.message == "progress" and renewed is None:
+                assert candidate.heartbeat_at == stale.heartbeat_at
+                await store._renew_lease(task.task_id, "live", 1)
+                renewed = (await store.require(task.task_id)).heartbeat_at
+            return await save(candidate, expected_version, **kwargs)
+
+        monkeypatch.setattr(store, "_save", interleave)
+        await TaskContext(store, task.task_id, worker_id="live", attempts=1).report(
+            message="progress"
+        )
+        latest = await store.require(task.task_id)
+        assert renewed is not None and renewed != stale.heartbeat_at
+        assert latest.heartbeat_at == renewed and latest.message == "progress"
+        assert await store.sweep_stale(timedelta(seconds=90)) == []
+        for status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.SUCCEEDED):
+            saved = await store.transition(task.task_id, status)
+            assert (saved.heartbeat_at is None) == (status is not TaskStatus.RUNNING)
+
+    @pytest.mark.parametrize("method", ["update", "enter_stage", "transition"])
+    async def test_internal_guard_is_not_a_public_task_field(
+        self, store: TaskStore, method: str
+    ) -> None:
+        task = await store.create("invalid-field")
+        with pytest.raises(ValueError, match="guard"):
+            if method == "update":
+                await store.update(task.task_id, guard=None)
+            elif method == "enter_stage":
+                await store.enter_stage(task.task_id, "ignored", guard=None)
+            else:
+                await store.transition(task.task_id, TaskStatus.RUNNING, guard=None)
+        assert await store.require(task.task_id) == task
+
     async def test_guarded_transition_rechecks_owner_after_cas_conflict(
         self,
         store: TaskStore,
@@ -51,14 +206,16 @@ class TaskStoreContract:
         replacement: Task | None = None
 
         async def racing(
-            candidate: Task, expected_version: int, *, bump: bool = True
+            candidate: Task, expected_version: int, *, bump: bool = True, **options: Any
         ) -> Task:
             nonlocal replacement
             if candidate.status is TaskStatus.SUCCEEDED and replacement is None:
                 replacement = await store.update(
                     task.task_id, worker_id="new", attempts=2
                 )
-            return await original_save(candidate, expected_version, bump=bump)
+            return await original_save(
+                candidate, expected_version, bump=bump, **options
+            )
 
         def guard(current: Task) -> None:
             if current.worker_id != "old" or current.attempts != 1:
@@ -86,7 +243,7 @@ class TaskStoreContract:
         injected = False
 
         async def racing(
-            candidate: Task, expected_version: int, *, bump: bool = True
+            candidate: Task, expected_version: int, *, bump: bool = True, **options: Any
         ) -> Task:
             nonlocal injected
             if not injected:
@@ -94,7 +251,9 @@ class TaskStoreContract:
                 await store.update(
                     task.task_id, context={"original": True, "peer": True}
                 )
-            return await original_save(candidate, expected_version, bump=bump)
+            return await original_save(
+                candidate, expected_version, bump=bump, **options
+            )
 
         monkeypatch.setattr(store, "_save", racing)
         await store._put_context(
@@ -555,13 +714,15 @@ class TaskStoreContract:
         raced = False
 
         async def takeover(
-            candidate: Task, expected_version: int, *, bump: bool = True
+            candidate: Task, expected_version: int, *, bump: bool = True, **options: Any
         ) -> Task:
             nonlocal raced
             if not raced and not bump:
                 raced = True
                 await store.update(task.task_id, worker_id="replacement")
-            return await original_save(candidate, expected_version, bump=bump)
+            return await original_save(
+                candidate, expected_version, bump=bump, **options
+            )
 
         store._save = takeover  # type: ignore[method-assign]
         try:

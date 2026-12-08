@@ -11,6 +11,7 @@ from typing import Any, Protocol
 from comet_rag.core.time import Time
 
 from .models import Task, TaskStatus
+from .states import TaskCancelled as TaskCancelled
 from .store import TaskLeaseLost, TaskStore
 
 # 负载分道
@@ -52,10 +53,6 @@ class Handoff:
 
 
 type Outcome = Done | Handoff
-
-
-class TaskCancelled(Exception):
-    """checkpoint 检测到取消请求时抛出，由执行器捕获并落成 CANCELLED。"""
 
 
 class RetriableError(Exception):
@@ -119,7 +116,7 @@ class TaskContext:
 
         `asyncio.Task.cancel()` 只在 await 点生效，跨进程更是完全无效，
         所以取消**必然**是协作式的：runner 需要在每个阶段边界、每轮长循环里
-        调一次 checkpoint，看见 CANCELLING 就干净退出。
+        调一次 checkpoint，看见 CANCELLING 就干净退出。长等待另由执行器续租时观察取消。
         """
         task = await self.snapshot()
         self._check_ownership(task)
