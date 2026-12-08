@@ -180,6 +180,12 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Refuse destructive downgrade while revision data still exists."""
     bind = op.get_bind()
+    # 先按固定顺序取得删表所需的锁；事务结束前，新的写入不能越过判空。
+    bind.execute(
+        sa.text(
+            "LOCK TABLE documents, document_revisions, document_parents IN ACCESS EXCLUSIVE MODE"
+        )
+    )
     checks = (
         ("document_parents", sa.text("SELECT count(*) FROM document_parents")),
         ("document_revisions", sa.text("SELECT count(*) FROM document_revisions")),
