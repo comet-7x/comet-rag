@@ -135,10 +135,16 @@ class Task:
     finished_at: datetime | None = None
     heartbeat_at: datetime | None = None
 
+    # 认领时提交的固定版本。与普通业务写入递增的 version 分开。
+    _claim_version: int | None = field(default=None, init=False, repr=False)
+
     # 序列化
     def to_dict(self) -> dict[str, Any]:
         """转成 JSON 友好结构（Redis/DB 落库、API 返回都用它）。"""
-        return _encode(asdict(self))
+        data = asdict(self)
+        if self._claim_version is None:
+            del data["_claim_version"]
+        return _encode(data)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Task:
@@ -163,13 +169,21 @@ class Task:
             )
             for r in d.get("stage_history", [])
         ]
-        known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in d.items() if k in known})
+        known = {f.name for f in fields(cls) if f.init}
+        task = cls(**{k: v for k, v in d.items() if k in known})
+        task._claim_version = d.get("_claim_version")
+        return task
 
     def public_view(self) -> dict[str, Any]:
         """给前端的裁剪视图：不漏 traceback、worker_id 这类内部信息。"""
         d = self.to_dict()
-        for k in ("worker_id", "version", "idempotency_key", "context"):
+        for k in (
+            "worker_id",
+            "version",
+            "_claim_version",
+            "idempotency_key",
+            "context",
+        ):
             d.pop(k, None)
         if self.error is not None:
             d["error"] = {"code": self.error.code, "message": self.error.message}
@@ -183,7 +197,7 @@ _DT_FIELDS = (
     "finished_at",
     "heartbeat_at",
 )
-FIELD_NAMES = frozenset(f.name for f in fields(Task))
+FIELD_NAMES = frozenset(f.name for f in fields(Task) if f.init)
 
 
 def _encode(value: Any) -> Any:

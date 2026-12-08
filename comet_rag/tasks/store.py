@@ -276,7 +276,7 @@ class TaskStore(ABC):
         expected_version: int | None = None,
         note: str | None = None,
         stale_before: datetime | None = None,
-        on_committed: Callable[[], None] | None = None,
+        on_committed: Callable[[Task], None] | None = None,
         **fields: Any,
     ) -> Task:
         """transition 的内核：所有权与状态机守卫在每一轮 CAS 中一起复验。"""
@@ -293,6 +293,8 @@ class TaskStore(ABC):
             task.status = to
             now = Time.now()
             task.updated_at = now
+            if frm is TaskStatus.PENDING and to is TaskStatus.RUNNING:
+                task._claim_version = task.version + 1
             if to is TaskStatus.RUNNING:
                 task.started_at = task.started_at or now
                 task.finished_at = None
@@ -326,7 +328,7 @@ class TaskStore(ABC):
         )
         if on_committed is not None:
             # 状态已提交。即使事件写失败，执行器也要用这次认领的身份收尾。
-            on_committed()
+            on_committed(saved)
         await self._append_event(
             task_id,
             "transition",
@@ -343,7 +345,13 @@ class TaskStore(ABC):
 
         await self._cas(task_id, None, mutate, bump=False)
 
-    async def _renew_lease(self, task_id: str, worker_id: str, attempts: int) -> None:
+    async def _renew_lease(
+        self,
+        task_id: str,
+        worker_id: str,
+        attempts: int,
+        claim_version: int | None = None,
+    ) -> None:
         """所有权检查参与每轮 CAS，旧尝试不能给接管者续租。"""
 
         def mutate(task: Task) -> None:
@@ -351,6 +359,7 @@ class TaskStore(ABC):
                 not task.status.is_active
                 or task.worker_id != worker_id
                 or task.attempts != attempts
+                or (claim_version is not None and task._claim_version != claim_version)
             ):
                 raise TaskLeaseLost(task_id)
             if task.status is TaskStatus.CANCELLING:
@@ -417,6 +426,7 @@ class TaskStore(ABC):
                 current.status is not task.status
                 or current.worker_id != task.worker_id
                 or current.attempts != task.attempts
+                or current._claim_version != task._claim_version
                 or current.max_attempts != task.max_attempts
                 or beat >= cutoff
             ):

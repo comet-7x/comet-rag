@@ -17,6 +17,7 @@ from .store import TaskLeaseLost, TaskNotFound, TaskStore, VersionConflict
 def _clone(task: Task) -> Task:
     """深拷可变字段，避免读取结果绕过 CAS 修改内存存储。"""
     copy = replace(task)
+    copy._claim_version = task._claim_version
     copy.context = deepcopy(task.context)
     copy.request = deepcopy(task.request)
     copy.result = deepcopy(task.result)
@@ -69,6 +70,9 @@ class InMemoryTaskStore(TaskStore):
                 raise VersionConflict(
                     f"任务 {task.task_id} 版本 {current.version} ≠ 期望 {expected_version}"
                 )
+            claiming = bump and task._claim_version == expected_version + 1
+            if not claiming and current._claim_version != task._claim_version:
+                raise TaskLeaseLost(task.task_id)
             if stale_before is not None:
                 beat = current.heartbeat_at or current.started_at or current.updated_at
                 if beat >= stale_before:

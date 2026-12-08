@@ -33,6 +33,7 @@ from comet_rag.tasks import (
     TaskError,
     TaskEvent,
     TaskNotFound,
+    TaskService,
     TaskStatus,
     TaskStore,
     VersionConflict,
@@ -42,6 +43,167 @@ from comet_rag.tasks.store import TaskLeaseLost
 
 
 class TaskStoreContract:
+    async def test_atomic_save_rejects_old_generation_even_with_current_row_version(
+        self, store: TaskStore
+    ) -> None:
+        task = await store.create(
+            "claim-generation", context={"_executor_claim_version": "business"}
+        )
+        first = await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="owner", attempts=1
+        )
+        await store.transition(task.task_id, TaskStatus.PENDING)
+        current = await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="owner", attempts=1
+        )
+        wrong = await store.require(task.task_id)
+        assert (
+            first._claim_version
+            == first.version
+            < current.version
+            == current._claim_version
+        )
+        assert "_claim_version" not in current.public_view()
+        for stale in (first._claim_version, None):
+            wrong._claim_version = stale
+            with pytest.raises(TaskLeaseLost):
+                await store._save(wrong, expected_version=current.version, bump=False)
+        with pytest.raises(TaskLeaseLost):
+            await store._renew_lease(task.task_id, "owner", 1, first._claim_version)
+        for name in ("_claim_version", "claim_version"):
+            fields: dict[str, Any] = {name: first.version}
+            with pytest.raises(ValueError):
+                await store.update(task.task_id, **fields)
+            with pytest.raises(ValueError):
+                await store.enter_stage(task.task_id, "bad", **fields)
+            with pytest.raises(ValueError):
+                await store.transition(task.task_id, TaskStatus.RUNNING, **fields)
+        assert await store.require(task.task_id) == current
+        assert current.context == {"_executor_claim_version": "business"}
+
+    @pytest.mark.parametrize(
+        "shared", [True, False], ids=["same-instance", "same-label"]
+    )
+    @pytest.mark.parametrize("pause", ["claim-reply", "runner", "context-save"])
+    async def test_retry_reset_fences_old_generation(
+        self,
+        store: TaskStore,
+        monkeypatch: pytest.MonkeyPatch,
+        shared: bool,
+        pause: str,
+    ) -> None:
+        class ControlledExecutor(InProcessExecutor):
+            async def submit(self, task_id: str, *, delay: float = 0.0) -> None:
+                # 人工 retry 仍完成真实状态迁移，由测试决定投递的执行时刻。
+                pass
+
+        old = ControlledExecutor(store, worker_id="named")
+        new = old if shared else ControlledExecutor(store, worker_id="named")
+        paused, resume, entered, finish = (asyncio.Event() for _ in range(4))
+        now = Time.now()
+        monkeypatch.setattr(Time, "now", lambda: now)
+        task = await store.create(
+            "reset-generation", max_attempts=1, context={"business": 1}
+        )
+        save, append = store._save, store._append_event
+        rejected = []
+        event_failed = False
+
+        async def stop_at_save(
+            row: Task, expected_version: int, **options: Any
+        ) -> Task:
+            if pause == "context-save" and row.context.get("writer") == "old":
+                paused.set()
+                await resume.wait()
+            saved = await save(row, expected_version, **options)
+            if (
+                pause == "claim-reply"
+                and row.status is TaskStatus.RUNNING
+                and not paused.is_set()
+            ):
+                paused.set()
+                await resume.wait()
+            return saved
+
+        async def write_event(
+            task_id: str,
+            type: str,
+            message: str = "",
+            data: dict[str, Any] | None = None,
+        ) -> TaskEvent:
+            nonlocal event_failed
+            if (
+                pause == "claim-reply"
+                and asyncio.current_task() is first_job
+                and data
+                and data.get("to") == "running"
+            ):
+                event_failed = True
+                raise OSError("late claim event failed")
+            return await append(task_id, type, message, data)
+
+        @register("reset-generation")
+        async def runner(ctx: TaskContext) -> Done:
+            if pause != "claim-reply" and not paused.is_set():
+                if pause == "runner":
+                    paused.set()
+                    await resume.wait()
+                for operation in (
+                    ctx.put(writer="old"),
+                    ctx.enter_stage("old"),
+                    ctx.report(message="old"),
+                    ctx.checkpoint(),
+                ):
+                    try:
+                        await operation
+                    except TaskLeaseLost:
+                        rejected.append(True)
+                return Done(result="old")
+            await ctx.put(writer="new")
+            entered.set()
+            await finish.wait()
+            return Done(result="new")
+
+        monkeypatch.setattr(store, "_save", stop_at_save)
+        monkeypatch.setattr(store, "_append_event", write_event)
+        first_job = asyncio.create_task(old.execute(task.task_id))
+        second_job = None
+        try:
+            await asyncio.wait_for(paused.wait(), 2)
+            now += timedelta(seconds=120)
+            assert await store.sweep_stale(timedelta(seconds=90)) == [task.task_id]
+            assert (await store.require(task.task_id)).status is TaskStatus.FAILED
+            await TaskService(store, new).retry(task.task_id, reset_attempts=True)
+            second_job = asyncio.create_task(new.execute(task.task_id))
+            await asyncio.wait_for(entered.wait(), 2)
+            fresh = await store.require(task.task_id)
+            resume.set()
+            await asyncio.wait_for(first_job, 2)
+            assert await store.require(task.task_id) == fresh
+            assert fresh.status is TaskStatus.RUNNING and fresh.attempts == 1
+            assert fresh.context == {"business": 1, "writer": "new"}
+            if pause == "claim-reply":
+                assert event_failed
+            else:
+                assert len(rejected) == 4
+            finish.set()
+            await asyncio.wait_for(second_job, 2)
+            done = await store.require(task.task_id)
+            assert done.status is TaskStatus.SUCCEEDED and done.result == "new"
+            assert done.context == fresh.context
+            events = await store.events(task.task_id, after_seq=-100)
+            assert [event.seq for event in events] == list(range(1, len(events) + 1))
+        finally:
+            resume.set()
+            finish.set()
+            await asyncio.gather(
+                first_job, *([second_job] if second_job else []), return_exceptions=True
+            )
+            await old.shutdown()
+            if new is not old:
+                await new.shutdown()
+            unregister("reset-generation")
+
     @pytest.mark.parametrize("successor", [None, "same-instance", "same-label"])
     async def test_claim_event_failure_only_finishes_its_own_claim(
         self, store: TaskStore, monkeypatch: pytest.MonkeyPatch, successor: str | None
@@ -119,13 +281,18 @@ class TaskStoreContract:
     async def test_plain_worker_id_from_legacy_task_can_be_reclaimed(
         self, store: TaskStore
     ) -> None:
-        task = await store.create(
-            "legacy-owner", max_attempts=2, context={"business": "untouched"}
+        task = Task(
+            task_id="legacy-plain-owner",
+            kind="legacy-owner",
+            status=TaskStatus.RUNNING,
+            worker_id="named",
+            attempts=1,
+            max_attempts=2,
+            context={"business": "untouched"},
+            heartbeat_at=Time.now() - timedelta(minutes=5),
         )
-        await store.transition(
-            task.task_id, TaskStatus.RUNNING, worker_id="named", attempts=1
-        )
-        await store.update(task.task_id, heartbeat_at=Time.now() - timedelta(minutes=5))
+        await store._insert(task)
+        assert (await store.require(task.task_id))._claim_version is None
         executor = InProcessExecutor(store, worker_id="named")
 
         @register("legacy-owner")
