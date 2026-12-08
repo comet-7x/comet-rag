@@ -89,6 +89,7 @@ class TaskContext:
         self._hb_interval = heartbeat_interval
         self._last_beat = Time.now()
         self._attempts = attempts
+        self._claim_version: int | None = None
 
     async def snapshot(self) -> Task:
         """读当前任务快照（副本，改它不会影响库）。"""
@@ -102,6 +103,10 @@ class TaskContext:
                 not task.status.is_active
                 or task.worker_id != self.worker_id
                 or task.attempts != self._attempts
+                or (
+                    self._claim_version is not None
+                    and task._claim_version != self._claim_version
+                )
             )
         ):
             raise TaskLeaseLost(self.task_id)
@@ -127,7 +132,7 @@ class TaskContext:
             self._last_beat = now
             if self.worker_id is not None and self._attempts is not None:
                 await self.store._renew_lease(
-                    self.task_id, self.worker_id, self._attempts
+                    self.task_id, self.worker_id, self._attempts, self._claim_version
                 )
             else:
                 await self.store.heartbeat(self.task_id)

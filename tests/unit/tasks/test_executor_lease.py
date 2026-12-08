@@ -109,7 +109,9 @@ async def test_renewal_failure_stops_runner_before_failure_is_recorded(
     executor._heartbeat_interval = 0.005
     stopped = asyncio.Event()
 
-    async def failing_renewal(task_id: str, worker_id: str, attempts: int) -> None:
+    async def failing_renewal(
+        task_id: str, worker_id: str, attempts: int, claim_version: int
+    ) -> None:
         raise ConnectionError("lease storage unavailable")
 
     monkeypatch.setattr(store, "_renew_lease", failing_renewal)

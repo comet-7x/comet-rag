@@ -57,7 +57,7 @@ def _to_columns(task: Task) -> dict[str, Any]:
     return values
 
 
-def _to_task(row: TaskRow) -> Task:
+def _to_task(row: TaskRow, claim_version: int | None) -> Task:
     """列值 → Task。走 `Task.from_dict()`，与写入端共用同一套编解码。"""
     payload: dict[str, Any] = {
         "task_id": row.task_id,
@@ -68,7 +68,19 @@ def _to_task(row: TaskRow) -> Task:
         payload[name] = getattr(row, name)
     for name in _JSON_FIELDS:
         payload[name] = getattr(row, name)
-    return Task.from_dict(payload)
+    task = Task.from_dict(payload)
+    task._claim_version = claim_version
+    return task
+
+
+# 对外事件序号从 1 开始。负序号单独记录每次原子认领的版本，不占事件流的序号。
+# 主键 (task_id, seq) 可直接定位最小序号；删除任务时与其余记录一并级联清理。
+_claim_version = (
+    select(-func.min(TaskEventRow.seq))
+    .where(TaskEventRow.task_id == TaskRow.task_id, TaskEventRow.seq < 0)
+    .correlate(TaskRow)
+    .scalar_subquery()
+)
 
 
 class PostgresTaskStore(TaskStore):
@@ -99,9 +111,12 @@ class PostgresTaskStore(TaskStore):
 
     async def _load(self, task_id: str) -> Task | None:
         async with self._db.session() as session:
-            row = await session.get(TaskRow, task_id)
-            # 每次都重新构造对象，天然是副本 —— 调用方改它不会影响库
-            return _to_task(row) if row is not None else None
+            row = (
+                await session.execute(
+                    select(TaskRow, _claim_version).where(TaskRow.task_id == task_id)
+                )
+            ).one_or_none()
+            return _to_task(*row) if row is not None else None
 
     async def _save(
         self,
@@ -132,6 +147,11 @@ class PostgresTaskStore(TaskStore):
                 )
                 .values(**values)
             )
+            claiming = bump and task._claim_version == next_version
+            if not claiming:
+                stmt = stmt.where(
+                    _claim_version.is_not_distinct_from(task._claim_version)
+                )
             if stale_before is not None:
                 stmt = stmt.where(
                     func.coalesce(
@@ -149,14 +169,26 @@ class PostgresTaskStore(TaskStore):
                 current = await session.get(TaskRow, task.task_id)
                 if current is None:
                     raise TaskNotFound(task.task_id)
-                if stale_before is not None and current.version == expected_version:
+                if current.version == expected_version:
                     raise TaskLeaseLost(task.task_id)
                 raise VersionConflict(
                     f"任务 {task.task_id} 版本 {current.version} ≠ 期望 {expected_version}"
                 )
 
+            if claiming:
+                # 与 RUNNING 状态共用本事务；回执返回前数据库就能区分前后两次认领。
+                session.add(
+                    TaskEventRow(
+                        task_id=task.task_id,
+                        seq=-next_version,
+                        at=task.updated_at,
+                        type="claim",
+                        message="",
+                        data={},
+                    )
+                )
             task.version = next_version
-            return _to_task(written)
+            return _to_task(written, task._claim_version)
 
     async def _remove(self, task_id: str) -> bool:
         async with self._db.transaction() as session:
@@ -194,8 +226,10 @@ class PostgresTaskStore(TaskStore):
             stmt = stmt.where(TaskRow.idempotency_key == idempotency_key)
 
         async with self._db.session() as session:
-            rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars()
-            return [_to_task(row) for row in rows]
+            rows = await session.execute(
+                stmt.add_columns(_claim_version).limit(limit).offset(offset)
+            )
+            return [_to_task(row, generation) for row, generation in rows]
 
     async def _append_event(
         self,
@@ -229,7 +263,7 @@ class PostgresTaskStore(TaskStore):
             next_seq = (
                 await session.execute(
                     select(func.coalesce(func.max(TaskEventRow.seq), 0) + 1).where(
-                        TaskEventRow.task_id == task_id
+                        TaskEventRow.task_id == task_id, TaskEventRow.seq > 0
                     )
                 )
             ).scalar_one()
@@ -260,7 +294,7 @@ class PostgresTaskStore(TaskStore):
                     select(TaskEventRow)
                     .where(
                         TaskEventRow.task_id == task_id,
-                        TaskEventRow.seq > after_seq,
+                        TaskEventRow.seq > max(after_seq, 0),
                     )
                     .order_by(TaskEventRow.seq)
                 )

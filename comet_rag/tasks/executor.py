@@ -31,6 +31,7 @@ class _Claim:
     """移交退还次数后再次认领，也不能复用旧收尾的本地身份。"""
 
     attempts: int
+    version: int
 
 
 class TaskExecutor(ABC):
@@ -116,12 +117,13 @@ class StoreDrivenExecutor(TaskExecutor):
             if expected_version is not None and task.version != expected_version:
                 return
             runner = get_runner(task.kind)  # 未注册的 kind 直接走失败分支
-            next_claim = _Claim(attempts=task.attempts + 1)
 
-            def record_claim() -> None:
+            def record_claim(saved: Task) -> None:
                 nonlocal claim
-                claim = next_claim
-                self._inflight[task_id] = next_claim
+                claim = _Claim(saved.attempts, saved.version)
+                current = self._inflight.get(task_id)
+                if current is None or current.version < claim.version:
+                    self._inflight[task_id] = claim
 
             try:
                 # **认领必须是原子的**：带上刚读到的版本号，谁先写谁赢。
@@ -149,6 +151,11 @@ class StoreDrivenExecutor(TaskExecutor):
                 # 执行的任务判死。
                 logger.info("任务 %s 已被其他 worker 认领，本次放弃", task_id)
                 return
+            if (
+                claim is None
+                or await self._still_mine(task_id, claimed=True, claim=claim) is None
+            ):
+                return
             ctx = TaskContext(
                 self._store,
                 task_id,
@@ -156,7 +163,8 @@ class StoreDrivenExecutor(TaskExecutor):
                 lane=self._lane,
                 attempts=task.attempts + 1,
             )
-            coro = self._run_with_lease(task_id, runner(ctx), task.attempts + 1)
+            ctx._claim_version = claim.version
+            coro = self._run_with_lease(task_id, runner(ctx), claim)
             outcome = (
                 await asyncio.wait_for(coro, self._timeout)
                 if self._timeout
@@ -183,11 +191,11 @@ class StoreDrivenExecutor(TaskExecutor):
                 self._inflight.pop(task_id)
 
     async def _run_with_lease(
-        self, task_id: str, coro: Awaitable[Outcome], attempts: int
+        self, task_id: str, coro: Awaitable[Outcome], claim: _Claim
     ) -> Outcome:
         """长阶段也持续续租；续租失败先停 runner，再交给外层收尾。"""
         running = asyncio.ensure_future(coro)
-        heartbeat = asyncio.create_task(self._keep_lease(task_id, attempts))
+        heartbeat = asyncio.create_task(self._keep_lease(task_id, claim))
         try:
             done, _ = await asyncio.wait(
                 {running, heartbeat}, return_when=asyncio.FIRST_COMPLETED
@@ -201,11 +209,13 @@ class StoreDrivenExecutor(TaskExecutor):
                     task.cancel()
             await asyncio.gather(running, heartbeat, return_exceptions=True)
 
-    async def _keep_lease(self, task_id: str, attempts: int) -> None:
+    async def _keep_lease(self, task_id: str, claim: _Claim) -> None:
         while True:
             await asyncio.sleep(self._heartbeat_interval)
             await asyncio.wait_for(
-                self._store._renew_lease(task_id, self._worker_id, attempts),
+                self._store._renew_lease(
+                    task_id, self._worker_id, claim.attempts, claim.version
+                ),
                 timeout=self._heartbeat_interval,
             )
 
@@ -220,7 +230,7 @@ class StoreDrivenExecutor(TaskExecutor):
             not task.status.is_active
             or task.worker_id != self._worker_id
             or (claim is not None and task.attempts != claim.attempts)
-            or (claim is not None and self._inflight.get(task_id, claim) is not claim)
+            or (claim is not None and task._claim_version != claim.version)
         ):
             logger.warning(
                 "任务 %s 已被 %s 接管（本 worker %s），放弃写入",
@@ -251,10 +261,7 @@ class StoreDrivenExecutor(TaskExecutor):
                     not current.status.is_active
                     or current.worker_id != self._worker_id
                     or current.attempts != attempts
-                    or (
-                        claim is not None
-                        and self._inflight.get(task.task_id, claim) is not claim
-                    )
+                    or (claim is not None and current._claim_version != claim.version)
                 ):
                     raise TaskLeaseLost(task.task_id)
             elif (
