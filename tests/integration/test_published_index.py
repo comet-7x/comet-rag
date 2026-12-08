@@ -7,6 +7,7 @@ import pytest
 from docx import Document
 
 from comet_rag.composition.index_maintenance import purge_index
+from comet_rag.engines.chunkers import ChunkDraft
 from comet_rag.engines.pipelines import PipelineConfig, PipelineHooks
 from comet_rag.infrastructure.persistence.document_store.postgres import (
     PostgresDocumentStore,
@@ -113,9 +114,9 @@ async def test_accepted_legacy_tail_delete_replayed_after_published_retry(
     runner()
     chunks = ["old one", "old two", "old three"]
 
-    @PipelineHooks.chunker(STUB_TYPE)
+    @PipelineHooks.document_chunker(STUB_TYPE)
     def chunk(*args):
-        return chunks.copy()
+        return [ChunkDraft(text=text, ordinal=i) for i, text in enumerate(chunks)]
 
     payload = []
     actual = vectors._async.delete

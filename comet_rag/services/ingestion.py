@@ -7,11 +7,13 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 from comet_rag.core.concurrency import Overloaded
 from comet_rag.core.logging import logger
@@ -21,12 +23,12 @@ from comet_rag.engines.documents.normalization import (
 )
 from comet_rag.engines.embedding.batch import aembed_documents
 from comet_rag.engines.pipelines import HookProvider, PipelineConfig, PipelineHooks
-from comet_rag.engines.utils import compute_sha256
 from comet_rag.ports import (
     BaseVectorStore,
     DocumentResourceLimitExceeded,
     EmbeddingPort,
     LoadedResource,
+    NormalizedDocument,
     RetryableDocumentUpstreamError,
     SourceContent,
     SourceLoaderPort,
@@ -34,6 +36,13 @@ from comet_rag.ports import (
 )
 from comet_rag.ports.document_store import RevisionDraft, RevisionKey
 from comet_rag.ports.published_index import PublishedIndex, physical_chunk_id
+from comet_rag.services.chunking import (
+    ChunkingService,
+    chunk_id,
+    dump_chunk_drafts,
+    load_chunk_drafts,
+    materialize_chunk_drafts,
+)
 from comet_rag.services.knowledge_base import KnowledgeBaseService
 from comet_rag.tasks import (
     LANE_CPU,
@@ -46,7 +55,18 @@ from comet_rag.tasks import (
     register,
 )
 
+_NORMALIZED_DOCUMENT = TypeAdapter(NormalizedDocument)
+
+
+def _checkpoint_mapping(value: object) -> dict[str, object]:
+    """不可变的块 metadata 在 Task JSON 中保存为普通映射。"""
+    if isinstance(value, MappingProxyType):
+        return dict(value)
+    raise TypeError(f"规范文档包含不可持久化的值：{type(value).__name__}")
+
+
 INGEST_KIND = "ingest"
+DEFAULT_MAX_CHUNK_CONTEXT_BYTES = 32 * 1024 * 1024
 
 # 缩短文档后的外部收尾是有界的。取消期间不再续租，也不留下脱离任务的删除协程。
 _TAIL_CLEANUP_TIMEOUT = 30.0
@@ -141,6 +161,7 @@ class IngestRunner:
         published_index: PublishedIndex | None = None,
         pause_index_writes: bool = False,
         max_extracted_text_bytes_by_type: Mapping[str, int] | None = None,
+        max_chunk_context_bytes: int = DEFAULT_MAX_CHUNK_CONTEXT_BYTES,
     ) -> None:
         self._embedding_model = embedding_model
         self._vector_store = vector_store
@@ -151,6 +172,10 @@ class IngestRunner:
         self._config = config or PipelineConfig()
         self._hooks = hooks or PipelineHooks
         self._normalizer = normalizer or MarkdownDocumentNormalizer()
+        self._chunking = ChunkingService(self._config, self._hooks)
+        if max_chunk_context_bytes <= 0:
+            raise ValueError("max_chunk_context_bytes 必须大于 0")
+        self._max_chunk_context_bytes = max_chunk_context_bytes
         self._max_extracted_text_bytes_by_type = {
             file_type.lower(): limit
             for file_type, limit in (max_extracted_text_bytes_by_type or {}).items()
@@ -222,6 +247,12 @@ class IngestRunner:
                 # 提取器溯源信息必须跨过 CPU/IO worker 的道次边界；否则 API
                 # 入库与库 Pipeline 会为同一文档生成不同的 chunk metadata。
                 document_metadata=dict(document.metadata),
+                # 文本与文档 metadata 已有独立键，其余规范化结果随 checkpoint 交接。
+                document_structure=to_jsonable_python(
+                    document,
+                    exclude={"markdown", "metadata"},
+                    fallback=_checkpoint_mapping,
+                ),
                 # 原文会在 chunking 后清掉；保留这个小标量才能在终态任务上
                 # 观察外部提取量，而不把整份 Markdown 长期留在任务表。
                 extracted_text_bytes=extracted_text_bytes,
@@ -253,14 +284,31 @@ class IngestRunner:
         task = await ctx.snapshot()
         text: str = task.context["text"]
         file_type: str = task.context["file_type"]
-
-        chunker = self._hooks.get_chunker(file_type)
-        chunks = await asyncio.to_thread(chunker, text, self._config)
+        raw_document_metadata = task.context.get("document_metadata")
+        document_metadata = (
+            dict(raw_document_metadata)
+            if isinstance(raw_document_metadata, dict)
+            else {}
+        )
+        document = _NORMALIZED_DOCUMENT.validate_python(
+            {
+                **task.context.get("document_structure", {}),
+                "markdown": text,
+                "metadata": document_metadata,
+            }
+        )
+        drafts = await asyncio.to_thread(self._chunking.split, file_type, document)
+        payload = dump_chunk_drafts(
+            drafts,
+            max_bytes=self._max_chunk_context_bytes,
+        )
 
         # 清掉原始文本：留着的话 context 会同时装文本和 chunk，体积翻倍，
         # 而后续阶段再也用不到它。
-        await ctx.put(chunks=chunks, text=None)
-        await ctx.report(message=f"已切分 {len(chunks)} 块")
+        await ctx.put(
+            chunk_drafts=payload, chunks=None, text=None, document_structure=None
+        )
+        await ctx.report(message=f"已切分 {len(drafts)} 块")
 
     async def _drop_stale_tail(
         self, kb_id: str, source_id: str, new_count: int, previous: int
@@ -272,7 +320,7 @@ class IngestRunner:
         """
         if previous <= new_count:
             return
-        stale = [compute_sha256(f"{source_id}:{i}") for i in range(new_count, previous)]
+        stale = [chunk_id(source_id, index) for index in range(new_count, previous)]
         await self._vector_store.adelete(kb_id, ids=stale)
         logger.info(f"清理旧版本多余的 {len(stale)} 块 source_id={source_id[:12]}")
 
@@ -324,7 +372,14 @@ class IngestRunner:
         """向量化并写入。按窗口边算边写，内存占用与文档大小无关。"""
         task = await ctx.snapshot()
         request = IngestRequest.model_validate(task.request)
-        chunks: list[str] = task.context["chunks"]
+        payload = task.context.get("chunk_drafts")
+        if payload is None:
+            # 升级前的 CPU worker 只交接有序文本。没有原文时不能反推 span。
+            legacy = task.context.get("chunks")
+            if not isinstance(legacy, list):
+                raise TypeError("indexing 需要 chunk_drafts 或旧版 chunks 列表")
+            payload = [{"ordinal": i, "text": text} for i, text in enumerate(legacy)]
+        drafts = load_chunk_drafts(payload)
         source_id: str = task.context["source_id"]
         file_type: str = task.context["file_type"]
         raw_document_metadata = task.context.get("document_metadata")
@@ -361,18 +416,18 @@ class IngestRunner:
             else:
                 if claim is None:
                     raise ValueError("发布需要有效认领")
-                if not isinstance(chunks, list):
-                    raise ValueError("发布需要完整的分块列表")
                 revision = RevisionKey(request.kb_id, source_id, uuid4().hex)
                 plan = hashlib.sha256(
-                    json.dumps(chunks, ensure_ascii=False).encode()
+                    json.dumps(
+                        [draft.text for draft in drafts], ensure_ascii=False
+                    ).encode()
                 ).hexdigest()
                 await published.areserve_for_claim(
                     RevisionDraft(
                         revision,
                         plan,
                         0,
-                        len(chunks),
+                        len(drafts),
                         request.source,
                         file_type,
                         metadata={"index_layout": "v1", "index_claim": claim},
@@ -381,18 +436,18 @@ class IngestRunner:
                     claim,
                 )
 
-            base_metadata = {
-                **document_metadata,
-                **request.metadata,
-                "kb_id": request.kb_id,  # spec A5 的租户维度
-                "source": task.context.get("source"),
-                "source_id": source_id,
-                "file_type": file_type,
-                "total_chunks": len(chunks),
-            }
-
-            if revision is not None:
-                base_metadata["document_revision"] = revision.revision_id
+            source = task.context.get("source")
+            if not isinstance(source, str):
+                raise TypeError("Task context.source 必须是 str")
+            chunks = materialize_chunk_drafts(
+                drafts,
+                source_id=source_id,
+                source=source,
+                file_type=file_type,
+                document_metadata=document_metadata,
+                request_metadata=request.metadata,
+                kb_id=request.kb_id,
+            )
 
             window = self._config.embed_batch_size
             written = 0
@@ -401,21 +456,24 @@ class IngestRunner:
                 batch = chunks[start : start + window]
                 embeddings = await aembed_documents(
                     self._embedding_model,
-                    batch,
+                    [chunk.text for chunk in batch],
                     max_concurrency=self._config.max_concurrency,
                 )
                 records = [
                     VectorRecord(
-                        id=physical_chunk_id(revision, start + offset)
-                        if revision
-                        else compute_sha256(f"{source_id}:{start + offset}"),
-                        text=text,
+                        id=physical_chunk_id(revision, chunk.ordinal)
+                        if revision is not None
+                        else chunk.id,
+                        text=chunk.text,
                         embedding=embedding,
-                        metadata={**base_metadata, "chunk_index": start + offset},
+                        metadata={
+                            **chunk.metadata,
+                            "document_revision": revision.revision_id,
+                        }
+                        if revision is not None
+                        else chunk.metadata,
                     )
-                    for offset, (text, embedding) in enumerate(
-                        zip(batch, embeddings, strict=True)
-                    )
+                    for chunk, embedding in zip(batch, embeddings, strict=True)
                 ]
                 if (
                     revision is None
@@ -452,9 +510,9 @@ class IngestRunner:
             f"入库完成 kb={request.kb_id} source_id={source_id[:12]} chunks={written}"
         )
         # chunks 已经落进向量库，没必要继续占着任务表
-        # 版本发布在任务成功事务中完成。失败重试仍需要原 chunks。
+        # 版本发布在任务成功事务中完成。失败重试仍需要分块 checkpoint。
         if revision is None:
-            await ctx.put(chunks=None)
+            await ctx.put(chunk_drafts=None, chunks=None)
         result = IngestOutcome(
             kb_id=request.kb_id,
             source_id=source_id,
@@ -478,6 +536,7 @@ def register_ingest_runner(runner: IngestRunner) -> None:
 
 
 __all__ = [
+    "DEFAULT_MAX_CHUNK_CONTEXT_BYTES",
     "INGEST_KIND",
     "IngestOutcome",
     "IngestRequest",

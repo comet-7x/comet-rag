@@ -17,12 +17,29 @@
 
 `PipelineHooks.extractor()` 与 `aextractor()` 注册的函数现在必须返回
 `ExtractedDocument`，不再直接返回字符串。Pipeline 会统一转换为
-`NormalizedDocument` 后再交给 Chunker，避免 DOCX、MinerU 与后续 PDF/OCR 各自维护
-一套跨格式空白和编码规则。自定义 Hook 可按以下方式迁移：
+`NormalizedDocument` 后再交给文档级 Chunking Strategy；Strategy 把 Markdown 交给
+原子 Chunker，避免 DOCX、MinerU 与后续 PDF/OCR 各自维护一套跨格式空白和编码规则。
+自定义 Hook 可按以下方式迁移：
 
 ```python
 return ExtractedDocument(markdown=text, metadata={"provider": "custom"})
 ```
+
+### Chunker API 收敛
+
+原子分块器现在直接接收 `str`，当前只有 `FixedSizeChunker` 和 `RecursiveChunker`。
+`BaseChunker`、`RecursiveCharacterTextSplitter` 及按格式/代码语言命名的参数型类已经
+删除；对应差异改用 `ChunkProfile`、`language_profile()` 与 `code_profile()` 表达。
+所有 separator 常量均为不可变元组；来源、知识库与索引关系的 metadata 合并规则位于
+`services.chunking`，不再作为原子 Chunker 的公共 API。
+
+### 入库 worker 切换顺序
+
+新版 indexing 可以从旧 CPU worker 持久化的 `chunks: list[str]` 续跑，保留文本顺序，
+这些旧块没有字符位置。新版 CPU worker 只写一份 `chunk_drafts`，旧 IO worker 无法消费。
+升级时先更新并排干所有旧 embedder，再启动新版 preprocessor。需要整体停机切换时，
+暂停接单并排干在途任务后同时更新两道。回滚前用新版 embedder 排干新版交接，
+包括重试、延迟队列和可从 indexing 续跑的任务，再恢复旧 worker。
 
 ### 配置变更
 

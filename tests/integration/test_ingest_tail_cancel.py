@@ -9,6 +9,7 @@ import pytest
 from arq import ArqRedis
 from arq.jobs import Job
 
+from comet_rag.engines.chunkers import ChunkDraft
 from comet_rag.engines.pipelines import PipelineConfig, PipelineHooks
 from comet_rag.infrastructure.persistence.sql import Database
 from comet_rag.infrastructure.persistence.task_store.postgres import PostgresTaskStore
@@ -120,9 +121,9 @@ async def test_shrinking_ingest_owns_final_cleanup(
             await acknowledge(initial.task_id)
             assert await store.acount(KB) == 3
 
-            @PipelineHooks.chunker(STUB_TYPE)
+            @PipelineHooks.document_chunker(STUB_TYPE)
             def one(*args):
-                return ["v2-only"]
+                return [ChunkDraft(text="v2-only", ordinal=0)]
 
             traced = AsyncMock(side_effect=cleanup)
             monkeypatch.setattr(store, "adelete", traced)
@@ -237,9 +238,9 @@ async def test_slow_cleanup_leaves_single_connection_for_renewal(
             assert await finish(seed.task_id) is TaskStatus.SUCCEEDED
             assert await store.acount(KB) == 3
 
-            @PipelineHooks.chunker(STUB_TYPE)
+            @PipelineHooks.document_chunker(STUB_TYPE)
             def one(*args):
-                return ["v2-only"]
+                return [ChunkDraft(text="v2-only", ordinal=0)]
 
             delete = store.adelete
             submitted_id = asyncio.get_running_loop().create_future()

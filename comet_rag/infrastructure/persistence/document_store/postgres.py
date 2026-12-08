@@ -455,6 +455,7 @@ class PostgresDocumentStore(DocumentStore):
         await _require_claim(session, task.task_id, version)
         await self._activate(session, key, managed=True)
         task.context.pop("chunks", None)
+        task.context.pop("chunk_drafts", None)
 
     async def aactivate_revision(self, revision: RevisionKey) -> Activation:
         async with self._db.transaction() as session:
