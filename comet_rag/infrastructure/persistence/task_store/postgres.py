@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, literal, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -316,8 +316,16 @@ class PostgresTaskStore(TaskStore):
         idempotency_key: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        before: tuple[datetime, str] | None = None,
     ) -> list[Task]:
-        stmt = select(TaskRow).order_by(TaskRow.created_at.desc())
+        stmt = select(TaskRow).order_by(
+            TaskRow.created_at.desc(), TaskRow.task_id.desc()
+        )
+        if before is not None:
+            stmt = stmt.where(
+                tuple_(TaskRow.created_at, TaskRow.task_id)
+                < tuple_(literal(before[0]), literal(before[1]))
+            )
         if kind is not None:
             stmt = stmt.where(TaskRow.kind == kind)
         if status is not None:
