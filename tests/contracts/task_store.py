@@ -25,18 +25,486 @@ import pytest
 
 from comet_rag.core.time import Time
 from comet_rag.tasks import (
+    InProcessExecutor,
     InvalidTransition,
     Task,
     TaskBusy,
+    TaskContext,
     TaskError,
+    TaskEvent,
     TaskNotFound,
+    TaskService,
     TaskStatus,
     TaskStore,
     VersionConflict,
 )
+from comet_rag.tasks.runner import Done, register, unregister
+from comet_rag.tasks.store import TaskLeaseLost
 
 
 class TaskStoreContract:
+    async def test_atomic_save_rejects_old_generation_even_with_current_row_version(
+        self, store: TaskStore
+    ) -> None:
+        task = await store.create(
+            "claim-generation", context={"_executor_claim_version": "business"}
+        )
+        first = await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="owner", attempts=1
+        )
+        await store.transition(task.task_id, TaskStatus.PENDING)
+        current = await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="owner", attempts=1
+        )
+        wrong = await store.require(task.task_id)
+        assert (
+            first._claim_version
+            == first.version
+            < current.version
+            == current._claim_version
+        )
+        assert "_claim_version" not in current.public_view()
+        for stale in (first._claim_version, None):
+            wrong._claim_version = stale
+            with pytest.raises(TaskLeaseLost):
+                await store._save(wrong, expected_version=current.version, bump=False)
+        with pytest.raises(TaskLeaseLost):
+            await store._renew_lease(task.task_id, "owner", 1, first._claim_version)
+        for name in ("_claim_version", "claim_version"):
+            fields: dict[str, Any] = {name: first.version}
+            with pytest.raises(ValueError):
+                await store.update(task.task_id, **fields)
+            with pytest.raises(ValueError):
+                await store.enter_stage(task.task_id, "bad", **fields)
+            with pytest.raises(ValueError):
+                await store.transition(task.task_id, TaskStatus.RUNNING, **fields)
+        assert await store.require(task.task_id) == current
+        assert current.context == {"_executor_claim_version": "business"}
+
+    @pytest.mark.parametrize(
+        "shared", [True, False], ids=["same-instance", "same-label"]
+    )
+    @pytest.mark.parametrize("pause", ["claim-reply", "runner", "context-save"])
+    async def test_retry_reset_fences_old_generation(
+        self,
+        store: TaskStore,
+        monkeypatch: pytest.MonkeyPatch,
+        shared: bool,
+        pause: str,
+    ) -> None:
+        class ControlledExecutor(InProcessExecutor):
+            async def submit(self, task_id: str, *, delay: float = 0.0) -> None:
+                # 人工 retry 仍完成真实状态迁移，由测试决定投递的执行时刻。
+                pass
+
+        old = ControlledExecutor(store, worker_id="named")
+        new = old if shared else ControlledExecutor(store, worker_id="named")
+        paused, resume, entered, finish = (asyncio.Event() for _ in range(4))
+        now = Time.now()
+        monkeypatch.setattr(Time, "now", lambda: now)
+        task = await store.create(
+            "reset-generation", max_attempts=1, context={"business": 1}
+        )
+        save, append = store._save, store._append_event
+        rejected = []
+        event_failed = False
+
+        async def stop_at_save(
+            row: Task, expected_version: int, **options: Any
+        ) -> Task:
+            if pause == "context-save" and row.context.get("writer") == "old":
+                paused.set()
+                await resume.wait()
+            saved = await save(row, expected_version, **options)
+            if (
+                pause == "claim-reply"
+                and row.status is TaskStatus.RUNNING
+                and not paused.is_set()
+            ):
+                paused.set()
+                await resume.wait()
+            return saved
+
+        async def write_event(
+            task_id: str,
+            type: str,
+            message: str = "",
+            data: dict[str, Any] | None = None,
+        ) -> TaskEvent:
+            nonlocal event_failed
+            if (
+                pause == "claim-reply"
+                and asyncio.current_task() is first_job
+                and data
+                and data.get("to") == "running"
+            ):
+                event_failed = True
+                raise OSError("late claim event failed")
+            return await append(task_id, type, message, data)
+
+        @register("reset-generation")
+        async def runner(ctx: TaskContext) -> Done:
+            if pause != "claim-reply" and not paused.is_set():
+                if pause == "runner":
+                    paused.set()
+                    await resume.wait()
+                for operation in (
+                    ctx.put(writer="old"),
+                    ctx.enter_stage("old"),
+                    ctx.report(message="old"),
+                    ctx.checkpoint(),
+                ):
+                    try:
+                        await operation
+                    except TaskLeaseLost:
+                        rejected.append(True)
+                return Done(result="old")
+            await ctx.put(writer="new")
+            entered.set()
+            await finish.wait()
+            return Done(result="new")
+
+        monkeypatch.setattr(store, "_save", stop_at_save)
+        monkeypatch.setattr(store, "_append_event", write_event)
+        first_job = asyncio.create_task(old.execute(task.task_id))
+        second_job = None
+        try:
+            await asyncio.wait_for(paused.wait(), 2)
+            now += timedelta(seconds=120)
+            assert await store.sweep_stale(timedelta(seconds=90)) == [task.task_id]
+            assert (await store.require(task.task_id)).status is TaskStatus.FAILED
+            await TaskService(store, new).retry(task.task_id, reset_attempts=True)
+            second_job = asyncio.create_task(new.execute(task.task_id))
+            await asyncio.wait_for(entered.wait(), 2)
+            fresh = await store.require(task.task_id)
+            resume.set()
+            await asyncio.wait_for(first_job, 2)
+            assert await store.require(task.task_id) == fresh
+            assert fresh.status is TaskStatus.RUNNING and fresh.attempts == 1
+            assert fresh.context == {"business": 1, "writer": "new"}
+            if pause == "claim-reply":
+                assert event_failed
+            else:
+                assert len(rejected) == 4
+            finish.set()
+            await asyncio.wait_for(second_job, 2)
+            done = await store.require(task.task_id)
+            assert done.status is TaskStatus.SUCCEEDED and done.result == "new"
+            assert done.context == fresh.context
+            events = await store.events(task.task_id, after_seq=-100)
+            assert [event.seq for event in events] == list(range(1, len(events) + 1))
+        finally:
+            resume.set()
+            finish.set()
+            await asyncio.gather(
+                first_job, *([second_job] if second_job else []), return_exceptions=True
+            )
+            await old.shutdown()
+            if new is not old:
+                await new.shutdown()
+            unregister("reset-generation")
+
+    @pytest.mark.parametrize("successor", [None, "same-instance", "same-label"])
+    async def test_claim_event_failure_only_finishes_its_own_claim(
+        self, store: TaskStore, monkeypatch: pytest.MonkeyPatch, successor: str | None
+    ) -> None:
+        old = InProcessExecutor(store, worker_id="shared")
+        new = (
+            old
+            if successor == "same-instance"
+            else InProcessExecutor(store, worker_id="shared")
+        )
+        entered, release = asyncio.Event(), asyncio.Event()
+        called = 0
+
+        @register("partial-claim")
+        async def runner(ctx: TaskContext) -> Done:
+            nonlocal called
+            called += 1
+            entered.set()
+            await release.wait()
+            return Done(result="successor")
+
+        task = await store.create("partial-claim")
+        append = store._append_event
+        next_job: asyncio.Task[None] | None = None
+        armed = True
+
+        async def fail_once(
+            task_id: str,
+            type: str,
+            message: str = "",
+            data: dict[str, Any] | None = None,
+        ) -> TaskEvent:
+            nonlocal next_job, armed
+            if (
+                armed
+                and type == "transition"
+                and data is not None
+                and data["to"] == "running"
+            ):
+                armed = False
+                if successor is not None:
+                    await store.transition(task_id, TaskStatus.PENDING, attempts=0)
+                    next_job = asyncio.create_task(new.execute(task_id))
+                    await asyncio.wait_for(entered.wait(), 2)
+                raise OSError("claim event failed")
+            return await append(task_id, type, message, data)
+
+        monkeypatch.setattr(store, "_append_event", fail_once)
+        try:
+            await old.execute(task.task_id)
+            latest = await store.require(task.task_id)
+            if successor is None:
+                assert called == 0
+                assert latest.status is TaskStatus.FAILED
+                assert (
+                    latest.error is not None
+                    and latest.error.message == "claim event failed"
+                )
+                assert (await store.events(task.task_id))[-1].data["to"] == "failed"
+            else:
+                assert called == 1 and latest.status is TaskStatus.RUNNING
+                release.set()
+                assert next_job is not None
+                await next_job
+                assert (await store.require(task.task_id)).result == "successor"
+        finally:
+            release.set()
+            if next_job is not None:
+                await next_job
+            await old.shutdown()
+            if new is not old:
+                await new.shutdown()
+            unregister("partial-claim")
+
+    async def test_plain_worker_id_from_legacy_task_can_be_reclaimed(
+        self, store: TaskStore
+    ) -> None:
+        task = Task(
+            task_id="legacy-plain-owner",
+            kind="legacy-owner",
+            status=TaskStatus.RUNNING,
+            worker_id="named",
+            attempts=1,
+            max_attempts=2,
+            context={"business": "untouched"},
+            heartbeat_at=Time.now() - timedelta(minutes=5),
+        )
+        await store._insert(task)
+        assert (await store.require(task.task_id))._claim_version is None
+        executor = InProcessExecutor(store, worker_id="named")
+
+        @register("legacy-owner")
+        async def finish(ctx: TaskContext) -> Done:
+            assert (await ctx.snapshot()).context == {"business": "untouched"}
+            return Done(result="recovered")
+
+        try:
+            assert await store.sweep_stale(timedelta(seconds=90)) == [task.task_id]
+            await executor.execute(task.task_id)
+            done = await store.require(task.task_id)
+            assert done.status is TaskStatus.SUCCEEDED and done.result == "recovered"
+            assert done.attempts == 2 and done.worker_id == executor.worker_id
+            assert done.context == {"business": "untouched"}
+        finally:
+            await executor.shutdown()
+            unregister("legacy-owner")
+
+    async def test_progress_save_preserves_renewal_after_its_read(
+        self, store: TaskStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        task = await store.create("progress-race", max_attempts=2)
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="live", attempts=1
+        )
+        stale = await store.update(
+            task.task_id, heartbeat_at=Time.now() - timedelta(minutes=2)
+        )
+        save = store._save
+        renewed = None
+
+        async def interleave(
+            candidate: Task, expected_version: int, **kwargs: Any
+        ) -> Task:
+            nonlocal renewed
+            if candidate.message == "progress" and renewed is None:
+                assert candidate.heartbeat_at == stale.heartbeat_at
+                await store._renew_lease(task.task_id, "live", 1)
+                renewed = (await store.require(task.task_id)).heartbeat_at
+            return await save(candidate, expected_version, **kwargs)
+
+        monkeypatch.setattr(store, "_save", interleave)
+        await TaskContext(store, task.task_id, worker_id="live", attempts=1).report(
+            message="progress"
+        )
+        latest = await store.require(task.task_id)
+        assert renewed is not None and renewed != stale.heartbeat_at
+        assert latest.heartbeat_at == renewed and latest.message == "progress"
+        assert await store.sweep_stale(timedelta(seconds=90)) == []
+        for status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.SUCCEEDED):
+            saved = await store.transition(task.task_id, status)
+            assert (saved.heartbeat_at is None) == (status is not TaskStatus.RUNNING)
+
+    @pytest.mark.parametrize("method", ["update", "enter_stage", "transition"])
+    async def test_internal_guard_is_not_a_public_task_field(
+        self, store: TaskStore, method: str
+    ) -> None:
+        task = await store.create("invalid-field")
+        with pytest.raises(ValueError, match="guard"):
+            if method == "update":
+                await store.update(task.task_id, guard=None)
+            elif method == "enter_stage":
+                await store.enter_stage(task.task_id, "ignored", guard=None)
+            else:
+                await store.transition(task.task_id, TaskStatus.RUNNING, guard=None)
+        assert await store.require(task.task_id) == task
+
+    async def test_guarded_transition_rechecks_owner_after_cas_conflict(
+        self,
+        store: TaskStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task = await store.create("guarded", max_attempts=3)
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="old", attempts=1
+        )
+        original_save = store._save
+        replacement: Task | None = None
+
+        async def racing(
+            candidate: Task, expected_version: int, *, bump: bool = True, **options: Any
+        ) -> Task:
+            nonlocal replacement
+            if candidate.status is TaskStatus.SUCCEEDED and replacement is None:
+                replacement = await store.update(
+                    task.task_id, worker_id="new", attempts=2
+                )
+            return await original_save(
+                candidate, expected_version, bump=bump, **options
+            )
+
+        def guard(current: Task) -> None:
+            if current.worker_id != "old" or current.attempts != 1:
+                raise TaskLeaseLost(task.task_id)
+
+        monkeypatch.setattr(store, "_save", racing)
+        with pytest.raises(TaskLeaseLost):
+            await store._transition_guarded(
+                task.task_id, TaskStatus.SUCCEEDED, guard=guard, result="stale"
+            )
+        assert replacement is not None
+        assert await store.require(task.task_id) == replacement
+        assert not any(
+            event.data.get("to") == "succeeded"
+            for event in await store.events(task.task_id)
+        )
+
+    async def test_context_merge_keeps_concurrent_keys_after_cas_conflict(
+        self,
+        store: TaskStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task = await store.create("context-merge", context={"original": True})
+        original_save = store._save
+        injected = False
+
+        async def racing(
+            candidate: Task, expected_version: int, *, bump: bool = True, **options: Any
+        ) -> Task:
+            nonlocal injected
+            if not injected:
+                injected = True
+                await store.update(
+                    task.task_id, context={"original": True, "peer": True}
+                )
+            return await original_save(
+                candidate, expected_version, bump=bump, **options
+            )
+
+        monkeypatch.setattr(store, "_save", racing)
+        await store._put_context(
+            task.task_id, {"ours": True}, guard=lambda current: None
+        )
+        assert (await store.require(task.task_id)).context == {
+            "original": True,
+            "peer": True,
+            "ours": True,
+        }
+
+    @pytest.mark.parametrize("renew", [True, False])
+    async def test_reclaim_checks_lease_at_storage_write(
+        self, store: TaskStore, monkeypatch: pytest.MonkeyPatch, renew: bool
+    ) -> None:
+        task = await store.create("lease-race", max_attempts=2)
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="live", attempts=1
+        )
+        stale = await store.update(
+            task.task_id, heartbeat_at=Time.now() - timedelta(minutes=5)
+        )
+        save = store._save
+        reached_write = False
+
+        async def interleave(
+            candidate: Task, expected_version: int, **kwargs: Any
+        ) -> Task:
+            nonlocal reached_write
+            if candidate.status is TaskStatus.PENDING:
+                reached_write = True
+                if renew:
+                    await store._renew_lease(task.task_id, "live", 1)
+                    renewed = await store.require(task.task_id)
+                    assert renewed.version == stale.version
+                    assert renewed.heartbeat_at != stale.heartbeat_at
+            return await save(candidate, expected_version, **kwargs)
+
+        monkeypatch.setattr(store, "_save", interleave)
+        recovered = await store.sweep_stale(timedelta(seconds=90))
+        assert reached_write
+        latest = await store.require(task.task_id)
+        if renew:
+            assert recovered == []
+            assert latest.status is TaskStatus.RUNNING
+            assert latest.worker_id == "live"
+            assert latest.heartbeat_at != stale.heartbeat_at
+        else:
+            assert recovered == [task.task_id]
+            assert latest.status is TaskStatus.PENDING
+
+    async def test_public_transition_rejects_internal_lease_cutoff(
+        self, store: TaskStore
+    ) -> None:
+        task = await store.create("invalid-transition-field")
+        with pytest.raises(ValueError, match="stale_before"):
+            await store.transition(task.task_id, TaskStatus.RUNNING, stale_before=None)
+        assert await store.require(task.task_id) == task
+
+    async def test_reclaim_does_not_use_heartbeat_from_old_candidate(
+        self,
+        store: TaskStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        task = await store.create("healthy", max_attempts=3)
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="healthy", attempts=1
+        )
+        await store.update(task.task_id, heartbeat_at=Time.now() - timedelta(minutes=5))
+        original_query = store._stale_candidates
+        healthy: Task | None = None
+
+        async def racing(lease: timedelta, now: Any) -> list[Task]:
+            nonlocal healthy
+            candidates = await original_query(lease, now)
+            await store.heartbeat(task.task_id)
+            healthy = await store.require(task.task_id)
+            return candidates
+
+        monkeypatch.setattr(store, "_stale_candidates", racing)
+        assert await store.sweep_stale(timedelta(seconds=90)) == []
+        assert healthy is not None
+        assert await store.require(task.task_id) == healthy
+
     """子类必须覆写 `store` fixture。类名不以 Test 开头，故本身不被收集。"""
 
     @pytest.fixture
@@ -350,6 +818,87 @@ class TaskStoreContract:
 
         new = (await store.require(task.task_id)).heartbeat_at
         assert old is not None and new is not None and new > old
+
+    async def test_owned_renewal_preserves_version_and_context(
+        self, store: TaskStore
+    ) -> None:
+        task = await store.create("demo", context={"checkpoint": "saved"})
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="owner", attempts=1
+        )
+        before = await store.update(
+            task.task_id, heartbeat_at=Time.now() - timedelta(minutes=1)
+        )
+
+        await store._renew_lease(task.task_id, "owner", 1)
+
+        current = await store.require(task.task_id)
+        assert current.version == before.version
+        assert current.context == {"checkpoint": "saved"}
+        assert current.heartbeat_at is not None
+        assert before.heartbeat_at is not None
+        assert current.heartbeat_at > before.heartbeat_at
+
+    @pytest.mark.parametrize(("worker_id", "attempts"), [("other", 1), ("owner", 2)])
+    async def test_owned_renewal_rejects_stale_attempt(
+        self, store: TaskStore, worker_id: str, attempts: int
+    ) -> None:
+        task = await store.create("demo")
+        before = await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id=worker_id, attempts=attempts
+        )
+
+        with pytest.raises(TaskLeaseLost):
+            await store._renew_lease(task.task_id, "owner", 1)
+
+        current = await store.require(task.task_id)
+        assert current.version == before.version
+        assert current.heartbeat_at == before.heartbeat_at
+
+    @pytest.mark.parametrize("status", [TaskStatus.PENDING, TaskStatus.SUCCEEDED])
+    async def test_owned_renewal_rejects_inactive_task(
+        self, store: TaskStore, status: TaskStatus
+    ) -> None:
+        task = await store.create("demo")
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="owner", attempts=1
+        )
+        await store.transition(task.task_id, status)
+
+        with pytest.raises(TaskLeaseLost):
+            await store._renew_lease(task.task_id, "owner", 1)
+
+        assert (await store.require(task.task_id)).heartbeat_at is None
+
+    async def test_owned_renewal_rechecks_owner_after_cas_conflict(
+        self, store: TaskStore
+    ) -> None:
+        task = await store.create("demo")
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="owner", attempts=1
+        )
+        original_save = store._save
+        raced = False
+
+        async def takeover(
+            candidate: Task, expected_version: int, *, bump: bool = True, **options: Any
+        ) -> Task:
+            nonlocal raced
+            if not raced and not bump:
+                raced = True
+                await store.update(task.task_id, worker_id="replacement")
+            return await original_save(
+                candidate, expected_version, bump=bump, **options
+            )
+
+        store._save = takeover  # type: ignore[method-assign]
+        try:
+            with pytest.raises(TaskLeaseLost):
+                await store._renew_lease(task.task_id, "owner", 1)
+        finally:
+            store._save = original_save  # type: ignore[method-assign]
+        assert raced
+        assert (await store.require(task.task_id)).worker_id == "replacement"
 
     async def test_loaded_task_is_isolated_from_the_store(
         self, store: TaskStore
