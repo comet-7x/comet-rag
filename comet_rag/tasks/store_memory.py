@@ -112,17 +112,19 @@ class InMemoryTaskStore(TaskStore):
         idempotency_key: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        before: tuple[datetime, str] | None = None,
     ) -> list[Task]:
         async with self._lock:
             rows = [
                 t
                 for t in self._tasks.values()
-                if (kind is None or t.kind == kind)
+                if (before is None or (t.created_at, t.task_id) < before)
+                and (kind is None or t.kind == kind)
                 and (status is None or t.status is status)
                 and (owner_id is None or t.owner_id == owner_id)
                 and (idempotency_key is None or t.idempotency_key == idempotency_key)
             ]
-        rows.sort(key=lambda t: t.created_at, reverse=True)
+        rows.sort(key=lambda t: (t.created_at, t.task_id), reverse=True)
         return [_clone(t) for t in rows[offset : offset + limit]]
 
     async def _append_event(
