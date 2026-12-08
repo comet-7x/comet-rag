@@ -43,6 +43,9 @@ from comet_rag.tasks import (
 
 INGEST_KIND = "ingest"
 
+# 缩短文档后的外部收尾是有界的。取消期间不再续租，也不留下脱离任务的删除协程。
+_TAIL_CLEANUP_TIMEOUT = 30.0
+
 #: 这些异常意味着"外部依赖此刻不可用"，重试有意义。
 #: 解析失败、维度不符、文件格式不支持等确定性错误**不在此列** ——
 #: 重试一万次也还是错的，只会白白消耗重试预算并推迟失败告知。
@@ -264,6 +267,50 @@ class IngestRunner:
         await self._vector_store.adelete(kb_id, ids=stale)
         logger.info(f"清理旧版本多余的 {len(stale)} 块 source_id={source_id[:12]}")
 
+    async def _replace_last_batch(
+        self,
+        ctx: TaskContext,
+        kb_id: str,
+        records: list[VectorRecord],
+        source_id: str,
+        count: int,
+        previous: int,
+    ) -> None:
+        write_returned = asyncio.Event()
+
+        async def write_and_trim() -> None:
+            try:
+                await ctx.checkpoint()
+                await self._vector_store.aupsert(kb_id, records)
+            finally:
+                write_returned.set()
+            # 只有已收到最终写回执的本代才能删除。锁仅跨删尾，不跨写入等待。
+            async with ctx.hold_claim_for_cleanup(_TAIL_CLEANUP_TIMEOUT):
+                await self._drop_stale_tail(kb_id, source_id, count, previous)
+
+        work = asyncio.create_task(write_and_trim())
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError as cancelled:
+            try:
+                async with asyncio.timeout(_TAIL_CLEANUP_TIMEOUT):
+                    draining = await ctx.cancellation_requested()
+                    if draining:
+                        await write_returned.wait()
+                if draining:
+                    # 写回执的期限不能吃掉已确认写入之后的删尾期限。
+                    await asyncio.shield(work)
+            except Exception as exc:
+                logger.exception(
+                    "入库取消期间未能完成末批写入与删尾 task={}", ctx.task_id
+                )
+                raise cancelled from exc
+            finally:
+                if not work.done():
+                    work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+            raise
+
     async def _index(self, ctx: TaskContext) -> Done:
         """向量化并写入。按窗口边算边写，内存占用与文档大小无关。"""
         task = await ctx.snapshot()
@@ -327,16 +374,23 @@ class IngestRunner:
                         zip(batch, embeddings, strict=True)
                     )
                 ]
-                await self._vector_store.aupsert(request.kb_id, records)
+                if previous > len(chunks) and start + len(records) == len(chunks):
+                    await self._replace_last_batch(
+                        ctx, request.kb_id, records, source_id, len(chunks), previous
+                    )
+                else:
+                    await self._vector_store.aupsert(request.kb_id, records)
                 written += len(records)
                 await ctx.report(
                     progress=0.66 + 0.34 * written / max(len(chunks), 1),
                     message=f"已写入 {written}/{len(chunks)} 块",
                 )
 
-            # 新版本比旧的短时，清掉多出来的尾巴。
-            # 必须先完成全部写入，失败时才能保留仍可用的旧版本。
-            await self._drop_stale_tail(request.kb_id, source_id, len(chunks), previous)
+            if not chunks and previous:
+                # 合法空文档没有待确认的写入，取消发生在删除前则保留旧块。
+                await ctx.checkpoint()
+                async with ctx.hold_claim_for_cleanup(_TAIL_CLEANUP_TIMEOUT):
+                    await self._drop_stale_tail(request.kb_id, source_id, 0, previous)
         except Exception as exc:
             raise _classify(exc, "indexing") from exc
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
@@ -53,6 +54,11 @@ class InMemoryTaskStore(TaskStore):
             task = self._tasks.get(task_id)
             return _clone(task) if task else None
 
+    async def _save_claim_change(
+        self, task: Task, expected_version: int, **options: Any
+    ) -> Task:
+        return await self._save(task, expected_version, changing_claim=True, **options)
+
     async def _save(
         self,
         task: Task,
@@ -61,8 +67,11 @@ class InMemoryTaskStore(TaskStore):
         bump: bool = True,
         stale_before: datetime | None = None,
         preserve_heartbeat: bool = False,
+        changing_claim: bool = False,
     ) -> Task:
-        async with self._lock:
+        # 锁只覆盖实际保存。提交后的迟到回执不能挡住下一次认领。
+        guard = self._claim_lock(task.task_id) if changing_claim else nullcontext()
+        async with guard, self._lock:
             current = self._tasks.get(task.task_id)
             if current is None:
                 raise TaskNotFound(task.task_id)
@@ -90,7 +99,7 @@ class InMemoryTaskStore(TaskStore):
             return _clone(task)
 
     async def _remove(self, task_id: str) -> bool:
-        async with self._lock:
+        async with self._claim_lock(task_id), self._lock:
             self._events.pop(task_id, None)
             return self._tasks.pop(task_id, None) is not None
 

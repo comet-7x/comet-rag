@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Protocol
@@ -115,6 +116,25 @@ class TaskContext:
         self._check_ownership(task)
         if task.status is TaskStatus.CANCELLING:
             raise TaskCancelled(self.task_id)
+
+    @asynccontextmanager
+    async def hold_claim_for_cleanup(self, timeout: float) -> AsyncIterator[None]:
+        """已确认的外部写入仍须收尾。允许本代 CANCELLING，禁止旧代启动清理。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        async with (
+            asyncio.timeout_at(deadline),
+            self.store._hold_claim(self.task_id, timeout) as task,
+        ):
+            self._check_ownership(task)
+            if loop.time() >= deadline:
+                raise TimeoutError("等待认领期间，外部收尾已超时")
+            yield
+
+    async def cancellation_requested(self) -> bool:
+        task = await self.snapshot()
+        self._check_ownership(task)
+        return task.status is TaskStatus.CANCELLING
 
     async def checkpoint(self) -> None:
         """协作式取消检查点 + 续租。

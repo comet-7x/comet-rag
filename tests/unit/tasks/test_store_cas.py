@@ -48,6 +48,7 @@ class _RacyStore(InMemoryTaskStore):
         bump: bool = True,
         stale_before: datetime | None = None,
         preserve_heartbeat: bool = False,
+        changing_claim: bool = False,
     ):
         self.save_calls += 1
         if self.remaining > 0:
@@ -62,6 +63,7 @@ class _RacyStore(InMemoryTaskStore):
             bump=bump,
             stale_before=stale_before,
             preserve_heartbeat=preserve_heartbeat,
+            changing_claim=changing_claim,
         )
 
 

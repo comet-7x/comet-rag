@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
@@ -118,6 +120,41 @@ class PostgresTaskStore(TaskStore):
             ).one_or_none()
             return _to_task(*row) if row is not None else None
 
+    @asynccontextmanager
+    async def _hold_claim(self, task_id: str, timeout: float) -> AsyncIterator[Task]:
+        async with self._db.transaction() as session:
+            # 进程被暂停时客户端定时器不会运行，由 PostgreSQL 兜底释放行锁。
+            # 保留管理员配置的更短超时，给正常客户端一个回滚窗口。
+            await session.execute(
+                text("""
+                SELECT set_config(name,
+                    least(coalesce(nullif(setting::bigint, 0), :ms), :ms)::text, true)
+                FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout'
+            """),
+                {"ms": max(1, int(timeout * 2000))},
+            )
+            # KEY SHARE 只与撤销/换代的 FOR UPDATE 互斥。普通更新、取消受理、
+            # 心跳和事件序号分配不会被向量存储的响应时间阻塞。
+            locked = await session.scalar(
+                select(TaskRow.task_id)
+                .where(TaskRow.task_id == task_id)
+                .with_for_update(read=True, key_share=True)
+            )
+            if locked is None:
+                raise TaskNotFound(task_id)
+            # 若取锁时等过其他事务，必须用新语句的快照读取刚提交的代际。
+            row, generation = (
+                await session.execute(
+                    select(TaskRow, _claim_version).where(TaskRow.task_id == task_id)
+                )
+            ).one()
+            yield _to_task(row, generation)
+
+    async def _save_claim_change(
+        self, task: Task, expected_version: int, **options: Any
+    ) -> Task:
+        return await self._save(task, expected_version, changing_claim=True, **options)
+
     async def _save(
         self,
         task: Task,
@@ -126,6 +163,7 @@ class PostgresTaskStore(TaskStore):
         bump: bool = True,
         stale_before: datetime | None = None,
         preserve_heartbeat: bool = False,
+        changing_claim: bool = False,
     ) -> Task:
         next_version = expected_version + 1 if bump else expected_version
         values = {**_to_columns(task), "version": next_version}
@@ -137,6 +175,15 @@ class PostgresTaskStore(TaskStore):
             )
 
         async with self._db.transaction() as session:
+            if changing_claim:
+                await session.execute(
+                    select(TaskRow.task_id)
+                    .where(
+                        TaskRow.task_id == task.task_id,
+                        TaskRow.version == expected_version,
+                    )
+                    .with_for_update()
+                )
             # 比较与写入必须在同一条语句里。分成"先查后写"会留出窗口，
             # 两个请求可能都读到同一个版本号、都认为自己该赢。
             stmt = (
@@ -244,7 +291,7 @@ class PostgresTaskStore(TaskStore):
         冲突会级联，重试次数再加也只是把失败概率往后推。根因是那个方案里
         并发写入者全都在抢同一个号，冲突是**必然**而非偶然。
 
-        改成先 `SELECT ... FOR UPDATE` 锁住父任务行：同一任务的事件写入被
+        改成先 `SELECT ... FOR NO KEY UPDATE` 锁住父任务行：同一任务的事件写入被
         串行化，序号分配不再有竞争；不同任务之间照样并行，因为锁的粒度是行。
         实际负载下这几乎没有代价 —— 一个任务同时只会有一个 runner 在推进它。
         """
@@ -254,7 +301,7 @@ class PostgresTaskStore(TaskStore):
                 await session.execute(
                     select(TaskRow.task_id)
                     .where(TaskRow.task_id == task_id)
-                    .with_for_update()
+                    .with_for_update(key_share=True)  # FOR NO KEY UPDATE，互斥分配 seq
                 )
             ).scalar_one_or_none()
             if locked is None:

@@ -40,6 +40,7 @@ class TakeoverDuringSave(InMemoryTaskStore):
         bump: bool = True,
         stale_before: datetime | None = None,
         preserve_heartbeat: bool = False,
+        changing_claim: bool = False,
     ) -> Task:
         if self.armed is task.status:
             self.armed = None
@@ -53,6 +54,7 @@ class TakeoverDuringSave(InMemoryTaskStore):
             bump=bump,
             stale_before=stale_before,
             preserve_heartbeat=preserve_heartbeat,
+            changing_claim=changing_claim,
         )
 
 
@@ -183,6 +185,7 @@ async def test_explicit_cancel_recomputes_status_after_a_race(
         bump: bool = True,
         stale_before: datetime | None = None,
         preserve_heartbeat: bool = False,
+        changing_claim: bool = False,
     ) -> Task:
         nonlocal raced
         if not raced:
@@ -201,6 +204,7 @@ async def test_explicit_cancel_recomputes_status_after_a_race(
             bump=bump,
             stale_before=stale_before,
             preserve_heartbeat=preserve_heartbeat,
+            changing_claim=changing_claim,
         )
 
     monkeypatch.setattr(store, "_save", save)
