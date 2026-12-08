@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Protocol
@@ -11,7 +12,8 @@ from typing import Any, Protocol
 from comet_rag.core.time import Time
 
 from .models import Task, TaskStatus
-from .store import TaskStore
+from .states import TaskCancelled as TaskCancelled
+from .store import TaskLeaseLost, TaskStore
 
 # 负载分道
 #
@@ -54,10 +56,6 @@ class Handoff:
 type Outcome = Done | Handoff
 
 
-class TaskCancelled(Exception):
-    """checkpoint 检测到取消请求时抛出，由执行器捕获并落成 CANCELLED。"""
-
-
 class RetriableError(Exception):
     """runner 主动声明「这次失败可以重试」（网络抖动、上游限流等）。"""
 
@@ -82,6 +80,7 @@ class TaskContext:
         worker_id: str | None = None,
         lane: str | None = None,
         heartbeat_interval: timedelta = timedelta(seconds=10),
+        attempts: int | None = None,
     ) -> None:
         self.store = store
         self.task_id = task_id
@@ -90,25 +89,77 @@ class TaskContext:
         self.lane = lane
         self._hb_interval = heartbeat_interval
         self._last_beat = Time.now()
+        self._attempts = attempts
+        self._claim_version: int | None = None
+
+    @property
+    def claim_version(self) -> int | None:
+        """本次成功认领的固定代际，供外部资源发布事务验证。"""
+        return self._claim_version
 
     async def snapshot(self) -> Task:
         """读当前任务快照（副本，改它不会影响库）。"""
         return await self.store.require(self.task_id)
+
+    def _check_ownership(self, task: Task) -> None:
+        if (
+            self.worker_id is not None
+            and self._attempts is not None
+            and (
+                not task.status.is_active
+                or task.worker_id != self.worker_id
+                or task.attempts != self._attempts
+                or (
+                    self._claim_version is not None
+                    and task._claim_version != self._claim_version
+                )
+            )
+        ):
+            raise TaskLeaseLost(self.task_id)
+
+    def _check_write(self, task: Task) -> None:
+        self._check_ownership(task)
+        if task.status is TaskStatus.CANCELLING:
+            raise TaskCancelled(self.task_id)
+
+    @asynccontextmanager
+    async def hold_claim_for_cleanup(self, timeout: float) -> AsyncIterator[None]:
+        """已确认的外部写入仍须收尾。允许本代 CANCELLING，禁止旧代启动清理。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        async with (
+            asyncio.timeout_at(deadline),
+            self.store._hold_claim(self.task_id, timeout, self._check_ownership),
+        ):
+            if loop.time() >= deadline:
+                raise TimeoutError("等待认领期间，外部收尾已超时")
+            yield
+
+    async def cancellation_requested(self) -> bool:
+        task = await self.snapshot()
+        self._check_ownership(task)
+        return task.status is TaskStatus.CANCELLING
 
     async def checkpoint(self) -> None:
         """协作式取消检查点 + 续租。
 
         `asyncio.Task.cancel()` 只在 await 点生效，跨进程更是完全无效，
         所以取消**必然**是协作式的：runner 需要在每个阶段边界、每轮长循环里
-        调一次 checkpoint，看见 CANCELLING 就干净退出。
+        调一次 checkpoint，看见 CANCELLING 就干净退出。长等待另由执行器续租时观察取消。
         """
         task = await self.snapshot()
+        self._check_ownership(task)
         if task.status is TaskStatus.CANCELLING:
             raise TaskCancelled(self.task_id)
         now = Time.now()
         if now - self._last_beat >= self._hb_interval:
             self._last_beat = now
-            await self.store.heartbeat(self.task_id)
+            if self.worker_id is not None and self._attempts is not None:
+                await self.store._renew_lease(
+                    self.task_id, self.worker_id, self._attempts, self._claim_version
+                )
+            else:
+                await self.store.heartbeat(self.task_id)
 
     async def enter_stage(
         self, stage: str, *, progress: float | None = None, message: str = ""
@@ -118,12 +169,13 @@ class TaskContext:
             fields["progress"] = progress
         if message:
             fields["message"] = message
-        await self.store.enter_stage(self.task_id, stage, **fields)
+        await self.store._enter_stage_guarded(
+            self.task_id, stage, guard=self._check_write, **fields
+        )
 
     async def put(self, **values: Any) -> None:
         """往 context 里写中间态（必须 JSON 友好）。续跑就靠它。"""
-        task = await self.snapshot()
-        await self.store.update(self.task_id, context={**task.context, **values})
+        await self.store._put_context(self.task_id, values, guard=self._check_write)
 
     async def report(
         self, *, progress: float | None = None, message: str | None = None
@@ -134,7 +186,9 @@ class TaskContext:
         if message is not None:
             fields["message"] = message
         if fields:
-            await self.store.update(self.task_id, **fields)
+            await self.store._update_guarded(
+                self.task_id, guard=self._check_write, **fields
+            )
 
 
 class Runner(Protocol):

@@ -18,20 +18,17 @@ arq 的 `Worker` 可以直接在当前事件循环里跑（`async_run()`）。�
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from collections.abc import AsyncIterator
 from typing import Any
-from uuid import uuid4
 
 import pytest
-from arq import ArqRedis, create_pool
-from arq.connections import RedisSettings
+from arq import ArqRedis
+from arq.constants import result_key_prefix
 from arq.jobs import Job
-from arq.worker import Worker
 
 from comet_rag.infrastructure.persistence.sql import Database
 from comet_rag.infrastructure.persistence.task_store.postgres import PostgresTaskStore
-from comet_rag.infrastructure.task_execution.arq import JOB_NAME, ArqExecutor, run_task
+from comet_rag.infrastructure.task_execution.arq import JOB_NAME, ArqExecutor
 from comet_rag.tasks import (
     Done,
     InMemoryTaskStore,
@@ -44,61 +41,11 @@ from comet_rag.tasks import (
 )
 from tests.contracts.support import wait_for_terminal, wait_until
 from tests.contracts.task_executor import TaskExecutorContract
+from tests.integration.arq_support import _fresh_queue, _make_worker, _running
+from tests.integration.arq_support import pool as pool
 from tests.integration.conftest import truncate_tables
 
 pytestmark = pytest.mark.integration
-
-
-#: 每个用例一条独立队列。共用队列时，上一个用例遗留的 job 会在下一个用例里
-#: 被消费，症状是"偶发的、与本用例无关的失败"——那类问题排查成本极高。
-def _fresh_queue() -> str:
-    return f"comet:test:{uuid4().hex[:8]}"
-
-
-@pytest.fixture
-async def pool(redis_url: str) -> AsyncIterator[ArqRedis]:
-    p = await create_pool(RedisSettings.from_dsn(redis_url))
-    try:
-        yield p
-    finally:
-        await p.aclose()
-
-
-def _make_worker(
-    pool: ArqRedis, queue: str, executor: ArqExecutor, *, max_jobs: int
-) -> Worker:
-    return Worker(
-        functions=[run_task],
-        redis_pool=pool,
-        queue_name=queue,
-        max_jobs=max_jobs,
-        # 默认 0.5s 会让每个用例都白等半秒；语义不受影响，只是轮询更勤
-        poll_delay=0.02,
-        handle_signals=False,  # 测试进程里抢信号会把 pytest 一起带走
-        ctx={"executor": executor},
-        # 重试归 TaskStore 管（attempts / max_attempts / 退避）。让 arq 也插一脚
-        # 会出现"库里记 2 次、实际跑了 6 次"，两套计数谁也不对。
-        retry_jobs=False,
-        max_tries=1,
-        keep_result=2,
-        log_results=False,
-    )
-
-
-@contextlib.asynccontextmanager
-async def _running(worker: Worker) -> AsyncIterator[Worker]:
-    runner = asyncio.create_task(worker.async_run())
-    try:
-        yield worker
-    finally:
-        runner.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await runner
-        # main 被取消不会带走已经起飞的 job 协程，得单独收
-        for job in list(worker.tasks.values()):
-            job.cancel()
-        if worker.tasks:
-            await asyncio.gather(*worker.tasks.values(), return_exceptions=True)
 
 
 # ── 契约 ───────────────────────────────────────────────────────────────────
@@ -216,7 +163,12 @@ async def test_job_id_must_vary_per_attempt(pool: ArqRedis) -> None:
 
     class _NaiveJobId(ArqExecutor):
         def job_id_for(
-            self, task_id: str, attempts: int, lane: str | None = None
+            self,
+            task_id: str,
+            attempts: int,
+            lane: str | None = None,
+            *,
+            version: int = 0,
         ) -> str:
             return task_id  # ← todo.md 的原始写法
 
@@ -338,7 +290,7 @@ async def test_cancel_written_by_producer_is_honoured_by_consumer(
     """跨进程取消的**唯一**通道是 TaskStore 里的 CANCELLING 标记。
 
     `asyncio.Task.cancel()` 传不过进程边界，所以取消必然是协作式的：
-    生产端只负责写状态，真正停下来靠 runner 走到 `ctx.checkpoint()`。
+    生产端只负责写状态；此例验证 runner 自身在 checkpoint 看到取消。
     """
     producer, _consumer, store_p, _store_c = split_pair
 
@@ -376,6 +328,72 @@ async def test_retry_is_rescheduled_through_the_queue(
     assert done.result == {"attempts": 2}
 
 
+async def test_pending_created_without_enqueue_is_repaired_across_connections(
+    split_pair: tuple[ArqExecutor, ArqExecutor, TaskStore, TaskStore],
+) -> None:
+    _producer, consumer, store_p, _store_c = split_pair
+    task = await store_p.create("arq-echo", request={"kb_id": "kb-repaired"})
+    # 模拟 API 在数据库提交后退出；消费端只从自己的连接对账，不依赖 API 重试。
+    assert await consumer.reconcile_pending() == 1
+    done = await wait_for_terminal(store_p, task.task_id, timeout=15.0)
+    assert done.status is TaskStatus.SUCCEEDED
+    assert done.attempts == 1
+    assert done.result["worker"] == consumer.worker_id
+
+
+async def test_pending_transport_result_is_removed_without_waiting_for_redis_ttl(
+    pool: ArqRedis,
+) -> None:
+    store = InMemoryTaskStore()
+    queue = _fresh_queue()
+    executor = ArqExecutor(store, pool=pool, queue_name=queue)
+    task = await store.create("arq-echo")
+    job_id = executor.job_id_for(task.task_id, 0, version=task.version)
+    await pool.set(result_key_prefix + job_id, b"transport failed", ex=300)
+    worker = _make_worker(pool, queue, executor, max_jobs=2)
+    try:
+        # 故意先不起消费者，确认真实 enqueue 不再被 result key 挡住。
+        assert await executor.reconcile_pending() == 1
+        assert await pool.zscore(queue, job_id) is not None
+        assert not await pool.exists(result_key_prefix + job_id)
+        async with _running(worker):
+            done = await wait_for_terminal(store, task.task_id, timeout=15.0)
+            assert done.status is TaskStatus.SUCCEEDED
+            assert done.attempts == 1
+    finally:
+        await executor.shutdown()
+
+
 async def _is_running(store: TaskStore, task_id: str) -> bool:
     task = await store.get(task_id)
     return task is not None and task.status is TaskStatus.RUNNING
+
+
+@register("arq-no-checkpoint")
+async def _no_checkpoint(ctx: TaskContext) -> Done:
+    await asyncio.Event().wait()
+    return Done(result="unexpected")
+
+
+async def test_cancel_without_checkpoint_finishes_while_consumer_is_alive(
+    split_pair: tuple[ArqExecutor, ArqExecutor, TaskStore, TaskStore],
+) -> None:
+    producer, consumer, store, _ = split_pair
+    consumer._heartbeat_interval = 0.25
+    task = await store.create("arq-no-checkpoint")
+    await producer.submit(task.task_id)
+
+    async def renewed() -> bool:
+        current = await store.require(task.task_id)
+        return (
+            current.status is TaskStatus.RUNNING
+            and current.started_at is not None
+            and current.heartbeat_at is not None
+            and current.heartbeat_at > current.started_at
+        )
+
+    await wait_until(renewed, timeout=5)
+    assert await producer.request_cancel(task.task_id)
+    done = await wait_for_terminal(store, task.task_id, timeout=2)
+    assert done.status is TaskStatus.CANCELLED
+    assert done.heartbeat_at is None and done.result is None
