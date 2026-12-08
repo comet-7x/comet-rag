@@ -242,12 +242,14 @@ async def test_slow_cleanup_leaves_single_connection_for_renewal(
                 return ["v2-only"]
 
             delete = store.adelete
+            submitted_id = asyncio.get_running_loop().create_future()
 
             async def slow_delete(*args, **kwargs):
                 # 保持默认十秒心跳；用独立连接确认续租在删尾返回前已经提交。
-                before = (await tasks.require(task.task_id)).heartbeat_at
+                task_id = await submitted_id
+                before = (await tasks.require(task_id)).heartbeat_at
                 await asyncio.sleep(21)
-                after = (await tasks.require(task.task_id)).heartbeat_at
+                after = (await tasks.require(task_id)).heartbeat_at
                 assert before is not None and after is not None and after > before
                 return await delete(*args, **kwargs)
 
@@ -255,6 +257,7 @@ async def test_slow_cleanup_leaves_single_connection_for_renewal(
             renew = AsyncMock(wraps=worker_tasks._renew_lease)
             monkeypatch.setattr(worker_tasks, "_renew_lease", renew)
             task = await service.submit(INGEST_KIND, request())
+            submitted_id.set_result(task.task_id)
             assert await finish(task.task_id) is TaskStatus.SUCCEEDED
             assert renew.await_count >= 2
             hits = await store.asearch(KB, [1.0, 1.0, 1.0], top_k=10)
