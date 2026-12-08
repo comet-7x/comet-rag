@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from comet_rag.core.time import Time
 
 from .models import Task, TaskEvent, TaskStatus
-from .store import TaskNotFound, TaskStore, VersionConflict
+from .store import TaskLeaseLost, TaskNotFound, TaskStore, VersionConflict
 
 
 def _clone(task: Task) -> Task:
     """深拷可变字段，避免读取结果绕过 CAS 修改内存存储。"""
     copy = replace(task)
+    copy._claim_version = task._claim_version
     copy.context = deepcopy(task.context)
     copy.request = deepcopy(task.request)
     copy.result = deepcopy(task.result)
@@ -51,10 +54,24 @@ class InMemoryTaskStore(TaskStore):
             task = self._tasks.get(task_id)
             return _clone(task) if task else None
 
-    async def _save(
-        self, task: Task, expected_version: int, *, bump: bool = True
+    async def _save_claim_change(
+        self, task: Task, expected_version: int, **options: Any
     ) -> Task:
-        async with self._lock:
+        return await self._save(task, expected_version, changing_claim=True, **options)
+
+    async def _save(
+        self,
+        task: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
+        changing_claim: bool = False,
+    ) -> Task:
+        # 锁只覆盖实际保存。提交后的迟到回执不能挡住下一次认领。
+        guard = self._claim_lock(task.task_id) if changing_claim else nullcontext()
+        async with guard, self._lock:
             current = self._tasks.get(task.task_id)
             if current is None:
                 raise TaskNotFound(task.task_id)
@@ -62,12 +79,27 @@ class InMemoryTaskStore(TaskStore):
                 raise VersionConflict(
                     f"任务 {task.task_id} 版本 {current.version} ≠ 期望 {expected_version}"
                 )
+            claiming = bump and task._claim_version == expected_version + 1
+            if not claiming and current._claim_version != task._claim_version:
+                raise TaskLeaseLost(task.task_id)
+            if stale_before is not None:
+                beat = current.heartbeat_at or current.started_at or current.updated_at
+                if beat >= stale_before:
+                    raise TaskLeaseLost(task.task_id)
+            if preserve_heartbeat:
+                task.heartbeat_at = current.heartbeat_at
+            elif (
+                not bump
+                and current.heartbeat_at is not None
+                and task.heartbeat_at is not None
+            ):
+                task.heartbeat_at = max(current.heartbeat_at, task.heartbeat_at)
             task.version = expected_version + 1 if bump else expected_version
             self._tasks[task.task_id] = _clone(task)
             return _clone(task)
 
     async def _remove(self, task_id: str) -> bool:
-        async with self._lock:
+        async with self._claim_lock(task_id), self._lock:
             self._events.pop(task_id, None)
             return self._tasks.pop(task_id, None) is not None
 
