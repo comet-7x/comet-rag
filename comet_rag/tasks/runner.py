@@ -124,9 +124,8 @@ class TaskContext:
         deadline = loop.time() + timeout
         async with (
             asyncio.timeout_at(deadline),
-            self.store._hold_claim(self.task_id, timeout) as task,
+            self.store._hold_claim(self.task_id, timeout, self._check_ownership),
         ):
-            self._check_ownership(task)
             if loop.time() >= deadline:
                 raise TimeoutError("等待认领期间，外部收尾已超时")
             yield

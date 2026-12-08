@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import delete, func, literal, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from comet_rag.core.time import Time
 from comet_rag.infrastructure.persistence.sql.models import TaskEventRow, TaskRow
@@ -121,34 +124,65 @@ class PostgresTaskStore(TaskStore):
             return _to_task(*row) if row is not None else None
 
     @asynccontextmanager
-    async def _hold_claim(self, task_id: str, timeout: float) -> AsyncIterator[Task]:
-        async with self._db.transaction() as session:
-            # 进程被暂停时客户端定时器不会运行，由 PostgreSQL 兜底释放行锁。
-            # 保留管理员配置的更短超时，给正常客户端一个回滚窗口。
-            await session.execute(
-                text("""
-                SELECT set_config(name,
-                    least(coalesce(nullif(setting::bigint, 0), :ms), :ms)::text, true)
-                FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout'
-            """),
-                {"ms": max(1, int(timeout * 2000))},
-            )
-            # KEY SHARE 只与撤销/换代的 FOR UPDATE 互斥。普通更新、取消受理、
-            # 心跳和事件序号分配不会被向量存储的响应时间阻塞。
-            locked = await session.scalar(
-                select(TaskRow.task_id)
-                .where(TaskRow.task_id == task_id)
-                .with_for_update(read=True, key_share=True)
-            )
-            if locked is None:
-                raise TaskNotFound(task_id)
-            # 若取锁时等过其他事务，必须用新语句的快照读取刚提交的代际。
-            row, generation = (
+    async def _claim_transaction(
+        self, task_id: str, *, reclaiming: bool = False
+    ) -> AsyncIterator[AsyncSession]:
+        """短事务内串行登记清理、换代及删除。等待清理时不能占用任务池连接。"""
+        while True:
+            async with self._db.transaction() as session:
+                await session.scalar(
+                    select(TaskRow.task_id)
+                    .where(TaskRow.task_id == task_id)
+                    .with_for_update()
+                )
+                remaining = await session.scalar(
+                    select(TaskEventRow.at - func.clock_timestamp()).where(
+                        TaskEventRow.task_id == task_id, TaskEventRow.seq == 0
+                    )
+                )
+                if remaining is None or remaining <= timedelta(0):
+                    yield session
+                    return
+            if reclaiming:
+                # 回收器下一轮再看，不能因为一个任务在删尾就挡住其他过期任务。
+                raise TaskLeaseLost(task_id)
+            await asyncio.sleep(min(0.1, remaining.total_seconds()))
+
+    @asynccontextmanager
+    async def _hold_claim(
+        self, task_id: str, timeout: float, check: Callable[[Task], None]
+    ) -> AsyncIterator[None]:
+        # seq=0 是私有的有界清理占用。负序号仍只记录认领，正序号仍只记录公开事件。
+        # 进程失联时由数据库时钟界定占用期，迟到的退出只能清除自己的标记。
+        token = uuid4().hex
+        marker = delete(TaskEventRow).where(
+            TaskEventRow.task_id == task_id, TaskEventRow.seq == 0
+        )
+        async with self._claim_transaction(task_id) as session:
+            row = (
                 await session.execute(
                     select(TaskRow, _claim_version).where(TaskRow.task_id == task_id)
                 )
-            ).one()
-            yield _to_task(row, generation)
+            ).one_or_none()
+            if row is None:
+                raise TaskNotFound(task_id)
+            check(_to_task(*row))
+            await session.execute(marker)
+            session.add(
+                TaskEventRow(
+                    task_id=task_id,
+                    seq=0,
+                    type="cleanup",
+                    message=token,
+                    data={},
+                    at=func.clock_timestamp() + timedelta(seconds=timeout),
+                )
+            )
+        # 正常返回才说明外部调用已确认。错误或取消保留标记至截止时间，
+        # 防止在尚不确定的调用之后立刻换代；过期标记无需后台清扫即可重用。
+        yield
+        async with self._db.transaction() as session:
+            await session.execute(marker.where(TaskEventRow.message == token))
 
     async def _save_claim_change(
         self, task: Task, expected_version: int, **options: Any
@@ -174,16 +208,12 @@ class PostgresTaskStore(TaskStore):
                 TaskRow.heartbeat_at, task.heartbeat_at
             )
 
-        async with self._db.transaction() as session:
-            if changing_claim:
-                await session.execute(
-                    select(TaskRow.task_id)
-                    .where(
-                        TaskRow.task_id == task.task_id,
-                        TaskRow.version == expected_version,
-                    )
-                    .with_for_update()
-                )
+        transaction = (
+            self._claim_transaction(task.task_id, reclaiming=stale_before is not None)
+            if changing_claim
+            else self._db.transaction()
+        )
+        async with transaction as session:
             # 比较与写入必须在同一条语句里。分成"先查后写"会留出窗口，
             # 两个请求可能都读到同一个版本号、都认为自己该赢。
             stmt = (
@@ -238,7 +268,7 @@ class PostgresTaskStore(TaskStore):
             return _to_task(written, task._claim_version)
 
     async def _remove(self, task_id: str) -> bool:
-        async with self._db.transaction() as session:
+        async with self._claim_transaction(task_id) as session:
             result = await session.execute(
                 delete(TaskRow).where(TaskRow.task_id == task_id)
             )
