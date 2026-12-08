@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import delete, func, insert, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -168,8 +168,8 @@ class PostgresTaskStore(TaskStore):
                 raise TaskNotFound(task_id)
             check(_to_task(*row))
             await session.execute(marker)
-            await session.execute(
-                insert(TaskEventRow).values(
+            session.add(
+                TaskEventRow(
                     task_id=task_id,
                     seq=0,
                     type="cleanup",
