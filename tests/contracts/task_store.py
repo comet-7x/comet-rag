@@ -472,6 +472,21 @@ class TaskStoreContract:
             assert recovered == [task.task_id]
             assert latest.status is TaskStatus.PENDING
 
+    async def test_pending_cursor_is_exclusive_and_breaks_timestamp_ties(
+        self, store: TaskStore
+    ) -> None:
+        now = Time.now()
+        tasks = [await store.create("page", created_at=now) for _ in range(4)]
+        ids = sorted((t.task_id for t in tasks), reverse=True)
+        first = await store.list_pending_before(None, limit=2)
+        assert [t.task_id for t in first] == ids[:2]
+        await store.create("page", created_at=now + timedelta(seconds=1))
+        second = await store.list_pending_before(
+            limit=2,
+            before=(first[-1].created_at, first[-1].task_id),
+        )
+        assert [t.task_id for t in second] == ids[2:]
+
     async def test_public_transition_rejects_internal_lease_cutoff(
         self, store: TaskStore
     ) -> None:

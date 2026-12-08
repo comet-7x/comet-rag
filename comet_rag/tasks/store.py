@@ -98,6 +98,7 @@ class TaskStore(ABC):
         idempotency_key: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        before: tuple[datetime, str] | None = None,
     ) -> list[Task]: ...
 
     @abstractmethod
@@ -185,6 +186,12 @@ class TaskStore(ABC):
         return await self._query(
             kind=kind, status=status, owner_id=owner_id, limit=limit, offset=offset
         )
+
+    async def list_pending_before(
+        self, before: tuple[datetime, str] | None, *, limit: int
+    ) -> list[Task]:
+        """按 (created_at, task_id) 倒序返回严格早于游标的一页待投递任务。"""
+        return await self._query(status=TaskStatus.PENDING, before=before, limit=limit)
 
     async def _cas(
         self,
