@@ -258,6 +258,7 @@ class TaskStore(ABC):
         只补不覆盖：移交窗口里已有的锚点比 stage 更准（stage 只由 enter_stage
         改写，跨 transition 留旧值），覆盖它会把锚点拨回一格。
         """
+        self._check_fields(fields)
         return await self._transition_guarded(
             task_id, to, expected_version=expected_version, note=note, **fields
         )
