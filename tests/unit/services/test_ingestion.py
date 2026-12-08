@@ -136,9 +136,7 @@ def stub_hooks(calls: dict[str, int]) -> Iterator[None]:
     """注册 stub 格式的 hook。conftest 的 autouse 夹具会在用例后还原（T11）。"""
 
     @PipelineHooks.extractor(STUB_TYPE)
-    def _extract(
-        lc: LoaderContent, config: PipelineConfig
-    ) -> ExtractedDocument:
+    def _extract(lc: LoaderContent, config: PipelineConfig) -> ExtractedDocument:
         calls["extract"] += 1
         return ExtractedDocument(markdown="段落一。段落二。段落三。")
 
@@ -262,9 +260,7 @@ async def test_ingest_prefers_async_extractor(
     async_calls = 0
 
     @PipelineHooks.aextractor(STUB_TYPE)
-    async def _extract(
-        lc: LoaderContent, config: PipelineConfig
-    ) -> ExtractedDocument:
+    async def _extract(lc: LoaderContent, config: PipelineConfig) -> ExtractedDocument:
         nonlocal async_calls
         async_calls += 1
         return ExtractedDocument(markdown="段落一。段落二。段落三。")
@@ -281,9 +277,7 @@ async def test_ingest_normalizes_before_chunking(svc: TaskService) -> None:
     received: list[str] = []
 
     @PipelineHooks.aextractor(STUB_TYPE)
-    async def _extract(
-        lc: LoaderContent, config: PipelineConfig
-    ) -> ExtractedDocument:
+    async def _extract(lc: LoaderContent, config: PipelineConfig) -> ExtractedDocument:
         return ExtractedDocument(markdown="第一段  \r\n\r\n\r\n第二段\u00a0正文\r\n")
 
     @PipelineHooks.document_chunker(STUB_TYPE)
@@ -341,9 +335,7 @@ async def test_extracted_metadata_is_preserved_with_safe_precedence(
     svc: TaskService, store: InMemoryVectorStore
 ) -> None:
     @PipelineHooks.aextractor(STUB_TYPE)
-    async def _extract(
-        lc: LoaderContent, config: PipelineConfig
-    ) -> ExtractedDocument:
+    async def _extract(lc: LoaderContent, config: PipelineConfig) -> ExtractedDocument:
         return ExtractedDocument(
             markdown="段落一。段落二。段落三。",
             metadata={
@@ -470,9 +462,7 @@ async def test_document_upstream_error_retries_extracting_stage(
     attempts = 0
 
     @PipelineHooks.aextractor(STUB_TYPE)
-    async def _extract(
-        lc: LoaderContent, config: PipelineConfig
-    ) -> ExtractedDocument:
+    async def _extract(lc: LoaderContent, config: PipelineConfig) -> ExtractedDocument:
         nonlocal attempts
         attempts += 1
         if attempts == 1:
@@ -760,3 +750,60 @@ async def test_ingest_into_unknown_kb_fails_fast(svc: TaskService) -> None:
     assert done.attempts == 1
     assert done.error is not None
     assert done.error.retriable is False
+
+
+async def test_old_indexing_checkpoint_keeps_chunk_order_without_spans(
+    svc: TaskService, store: InMemoryVectorStore, calls: dict[str, int]
+) -> None:
+    task = await svc.submit(
+        INGEST_KIND,
+        request(),
+        resume_stage="indexing",
+        context={
+            "text": None,
+            "chunks": ["second", "first"],
+            "source": "legacy",
+            "file_type": STUB_TYPE,
+            "source_id": "old-source",
+        },
+    )
+    done = await wait_for_terminal(svc.store, task.task_id)
+    assert done.status is TaskStatus.SUCCEEDED, done.error
+    assert calls == {"extract": 0, "chunk": 0}
+    rows = sorted(store.snapshot()[KB], key=lambda row: row["metadata"]["chunk_index"])
+    assert [row["text"] for row in rows] == ["second", "first"]
+    assert all(
+        "chunk_start" not in row["metadata"] and "chunk_end" not in row["metadata"]
+        for row in rows
+    )
+
+
+async def test_library_and_task_strategy_receive_the_same_document_structure(
+    svc: TaskService, loader: StubLoader, store: InMemoryVectorStore
+) -> None:
+    @PipelineHooks.extractor(STUB_TYPE)
+    def markdown(lc: LoaderContent, config: PipelineConfig) -> ExtractedDocument:
+        return ExtractedDocument("# Title\ncontent")
+
+    seen = []
+
+    @PipelineHooks.document_chunker(STUB_TYPE)
+    def section(
+        document: NormalizedDocument, config: PipelineConfig
+    ) -> list[ChunkDraft]:
+        seen.append(document)
+        blocks = getattr(document, "blocks", ())
+        text = blocks[0].heading_path[0] if blocks else document.markdown
+        return [ChunkDraft(text=text, ordinal=0)]
+
+    library = Pipeline(loader=loader, config=PipelineConfig(embed=False)).run(
+        "任意来源"
+    )
+    task = await svc.submit(INGEST_KIND, request())
+    done = await wait_for_terminal(svc.store, task.task_id)
+    assert done.status is TaskStatus.SUCCEEDED, done.error
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    assert [row["text"] for row in store.snapshot()[KB]] == [
+        chunk.text for chunk in library.chunks
+    ]

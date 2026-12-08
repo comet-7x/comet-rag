@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
+from pydantic_core import to_jsonable_python
 
 from comet_rag.core.concurrency import Overloaded
 from comet_rag.core.logging import logger
@@ -47,6 +49,16 @@ from comet_rag.tasks import (
     TaskContext,
     register,
 )
+
+_NORMALIZED_DOCUMENT = TypeAdapter(NormalizedDocument)
+
+
+def _checkpoint_mapping(value: object) -> dict[str, object]:
+    """不可变的块 metadata 在 Task JSON 中保存为普通映射。"""
+    if isinstance(value, MappingProxyType):
+        return dict(value)
+    raise TypeError(f"规范文档包含不可持久化的值：{type(value).__name__}")
+
 
 INGEST_KIND = "ingest"
 DEFAULT_MAX_CHUNK_CONTEXT_BYTES = 32 * 1024 * 1024
@@ -219,6 +231,12 @@ class IngestRunner:
                 # 提取器溯源信息必须跨过 CPU/IO worker 的道次边界；否则 API
                 # 入库与库 Pipeline 会为同一文档生成不同的 chunk metadata。
                 document_metadata=dict(document.metadata),
+                # 文本与文档 metadata 已有独立键，其余规范化结果随 checkpoint 交接。
+                document_structure=to_jsonable_python(
+                    document,
+                    exclude={"markdown", "metadata"},
+                    fallback=_checkpoint_mapping,
+                ),
                 # 原文会在 chunking 后清掉；保留这个小标量才能在终态任务上
                 # 观察外部提取量，而不把整份 Markdown 长期留在任务表。
                 extracted_text_bytes=extracted_text_bytes,
@@ -256,7 +274,13 @@ class IngestRunner:
             if isinstance(raw_document_metadata, dict)
             else {}
         )
-        document = NormalizedDocument(markdown=text, metadata=document_metadata)
+        document = _NORMALIZED_DOCUMENT.validate_python(
+            {
+                **task.context.get("document_structure", {}),
+                "markdown": text,
+                "metadata": document_metadata,
+            }
+        )
         drafts = await asyncio.to_thread(self._chunking.split, file_type, document)
         payload = dump_chunk_drafts(
             drafts,
@@ -265,7 +289,9 @@ class IngestRunner:
 
         # 清掉原始文本：留着的话 context 会同时装文本和 chunk，体积翻倍，
         # 而后续阶段再也用不到它。
-        await ctx.put(chunk_drafts=payload, chunks=None, text=None)
+        await ctx.put(
+            chunk_drafts=payload, chunks=None, text=None, document_structure=None
+        )
         await ctx.report(message=f"已切分 {len(drafts)} 块")
 
     async def _drop_stale_tail(
@@ -286,7 +312,14 @@ class IngestRunner:
         """向量化并写入。按窗口边算边写，内存占用与文档大小无关。"""
         task = await ctx.snapshot()
         request = IngestRequest.model_validate(task.request)
-        drafts = load_chunk_drafts(task.context["chunk_drafts"])
+        payload = task.context.get("chunk_drafts")
+        if payload is None:
+            # 升级前的 CPU worker 只交接有序文本。没有原文时不能反推 span。
+            legacy = task.context.get("chunks")
+            if not isinstance(legacy, list):
+                raise TypeError("indexing 需要 chunk_drafts 或旧版 chunks 列表")
+            payload = [{"ordinal": i, "text": text} for i, text in enumerate(legacy)]
+        drafts = load_chunk_drafts(payload)
         source_id: str = task.context["source_id"]
         file_type: str = task.context["file_type"]
         raw_document_metadata = task.context.get("document_metadata")

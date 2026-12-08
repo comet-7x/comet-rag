@@ -33,6 +33,14 @@ return ExtractedDocument(markdown=text, metadata={"provider": "custom"})
 所有 separator 常量均为不可变元组；来源、知识库与索引关系的 metadata 合并规则位于
 `services.chunking`，不再作为原子 Chunker 的公共 API。
 
+### 入库 worker 切换顺序
+
+新版 indexing 可以从旧 CPU worker 持久化的 `chunks: list[str]` 续跑，保留文本顺序，
+这些旧块没有字符位置。新版 CPU worker 只写一份 `chunk_drafts`，旧 IO worker 无法消费。
+升级时先更新并排干所有旧 embedder，再启动新版 preprocessor。需要整体停机切换时，
+暂停接单并排干在途任务后同时更新两道。回滚前用新版 embedder 排干新版交接，
+包括重试、延迟队列和可从 indexing 续跑的任务，再恢复旧 worker。
+
 ### 配置变更
 
 `infrastructure_config.vector_database.collection_name` 已移除，改为：
