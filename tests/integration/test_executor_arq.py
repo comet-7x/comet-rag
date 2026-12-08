@@ -284,7 +284,7 @@ async def test_cancel_written_by_producer_is_honoured_by_consumer(
     """跨进程取消的**唯一**通道是 TaskStore 里的 CANCELLING 标记。
 
     `asyncio.Task.cancel()` 传不过进程边界，所以取消必然是协作式的：
-    生产端只负责写状态，真正停下来靠 runner 走到 `ctx.checkpoint()`。
+    生产端只负责写状态；此例验证 runner 自身在 checkpoint 看到取消。
     """
     producer, _consumer, store_p, _store_c = split_pair
 
@@ -325,3 +325,33 @@ async def test_retry_is_rescheduled_through_the_queue(
 async def _is_running(store: TaskStore, task_id: str) -> bool:
     task = await store.get(task_id)
     return task is not None and task.status is TaskStatus.RUNNING
+
+
+@register("arq-no-checkpoint")
+async def _no_checkpoint(ctx: TaskContext) -> Done:
+    await asyncio.Event().wait()
+    return Done(result="unexpected")
+
+
+async def test_cancel_without_checkpoint_finishes_while_consumer_is_alive(
+    split_pair: tuple[ArqExecutor, ArqExecutor, TaskStore, TaskStore],
+) -> None:
+    producer, consumer, store, _ = split_pair
+    consumer._heartbeat_interval = 0.25
+    task = await store.create("arq-no-checkpoint")
+    await producer.submit(task.task_id)
+
+    async def renewed() -> bool:
+        current = await store.require(task.task_id)
+        return (
+            current.status is TaskStatus.RUNNING
+            and current.started_at is not None
+            and current.heartbeat_at is not None
+            and current.heartbeat_at > current.started_at
+        )
+
+    await wait_until(renewed, timeout=5)
+    assert await producer.request_cancel(task.task_id)
+    done = await wait_for_terminal(store, task.task_id, timeout=2)
+    assert done.status is TaskStatus.CANCELLED
+    assert done.heartbeat_at is None and done.result is None

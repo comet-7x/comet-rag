@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from .models import TaskStatus as S
 
+
+class TaskCancelled(Exception):
+    """检查点或续租观察到取消请求，交由执行器按所有权收尾。"""
+
+
 _ALLOWED: dict[S, frozenset[S]] = {
     # 排队中：可开跑、可直接取消；参数非法等前置校验失败可直接判死
     S.PENDING: frozenset({S.RUNNING, S.CANCELLED, S.FAILED}),
