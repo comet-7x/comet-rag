@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Any
+from weakref import WeakValueDictionary
 
 from comet_rag.core.logging import logger
 from comet_rag.core.time import Time
@@ -19,7 +23,7 @@ from .models import (
     TaskStatus,
     new_task_id,
 )
-from .states import InvalidTransition, assert_transition
+from .states import InvalidTransition, TaskCancelled, assert_transition
 
 
 class TaskNotFound(LookupError):
@@ -64,10 +68,18 @@ class TaskStore(ABC):
 
     @abstractmethod
     async def _save(
-        self, task: Task, expected_version: int, *, bump: bool = True
+        self,
+        task: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ) -> Task:
         """CAS 写入：版本不符抛 VersionConflict；成功则 version += 1。
 
+        preserve_heartbeat 要求保留写入瞬间的心跳；普通业务更新没有续租权限。
+        回收传入 stale_before 时，存储须在同一写操作复验租约仍然过期。
         `bump=False` 用于**纯运维写入**（目前只有心跳）：它每隔几秒就要写一次，
         若也涨版本号，会把所有 runner 手里的 expected_version 撞失效，
         乐观锁退化成「不停重试」。语义上心跳不属于任务状态的变更。
@@ -99,6 +111,29 @@ class TaskStore(ABC):
 
     @abstractmethod
     async def events(self, task_id: str, *, after_seq: int = 0) -> list[TaskEvent]: ...
+
+    @cached_property
+    def _claim_locks(self) -> WeakValueDictionary[str, asyncio.Lock]:
+        return WeakValueDictionary()
+
+    def _claim_lock(self, task_id: str) -> asyncio.Lock:
+        return self._claim_locks.setdefault(task_id, asyncio.Lock())
+
+    @asynccontextmanager
+    async def _hold_claim(
+        self, task_id: str, timeout: float, check: Callable[[Task], None]
+    ) -> AsyncIterator[None]:
+        """同一任务的撤销或换代与外部收尾互斥；取消受理与续租仍可进行。"""
+        async with self._claim_lock(task_id):
+            check(await self.require(task_id))
+            yield
+
+    async def _save_claim_change(
+        self, task: Task, expected_version: int, **options: Any
+    ) -> Task:
+        # 进程内默认实现。共享存储应在自身事务内与 _hold_claim 配对。
+        async with self._claim_lock(task.task_id):
+            return await self._save(task, expected_version, **options)
 
     # 模板方法（所有实现共用）
     async def create(
@@ -158,6 +193,7 @@ class TaskStore(ABC):
         mutate: Callable[[Task], Any],
         *,
         bump: bool = True,
+        stale_before: datetime | None = None,
     ) -> tuple[Task, Any]:
         """执行 CAS 更新。
 
@@ -168,9 +204,28 @@ class TaskStore(ABC):
         for _ in range(_CAS_RETRIES):
             task = await self.require(task_id)
             self._check_version(task, expected_version)
+            was_active = task.status.is_active
+            old_beat = task.heartbeat_at
+            owner = (task.worker_id, task.attempts, task._claim_version, was_active)
             extra = mutate(task)
+            next_owner = (
+                task.worker_id,
+                task.attempts,
+                task._claim_version,
+                task.status.is_active,
+            )
+            save = self._save_claim_change if owner != next_owner else self._save
             try:
-                saved = await self._save(task, expected_version=task.version, bump=bump)
+                saved = await save(
+                    task,
+                    expected_version=task.version,
+                    bump=bump,
+                    stale_before=stale_before,
+                    preserve_heartbeat=bump
+                    and was_active
+                    and task.status.is_active
+                    and task.heartbeat_at == old_beat,
+                )
             except VersionConflict as exc:
                 if expected_version is not None:
                     raise  # 调用方的版本假设，不能替它重试
@@ -184,13 +239,41 @@ class TaskStore(ABC):
     ) -> Task:
         """改非状态字段。传 expected_version 即启用乐观锁。"""
         self._check_fields(fields)
+        return await self._update_guarded(
+            task_id, expected_version=expected_version, **fields
+        )
+
+    async def _update_guarded(
+        self,
+        task_id: str,
+        *,
+        guard: Callable[[Task], None] | None = None,
+        expected_version: int | None = None,
+        **fields: Any,
+    ) -> Task:
+        self._check_fields(fields)
 
         def mutate(task: Task) -> None:
+            if guard is not None:
+                guard(task)
             for k, v in fields.items():
                 setattr(task, k, v)
             task.updated_at = Time.now()
 
         saved, _ = await self._cas(task_id, expected_version, mutate)
+        return saved
+
+    async def _put_context(
+        self, task_id: str, values: dict[str, Any], *, guard: Callable[[Task], None]
+    ) -> Task:
+        """合并在 CAS 内完成，重读不能丢掉其他并发写入的 context 键。"""
+
+        def mutate(task: Task) -> None:
+            guard(task)
+            task.context = {**task.context, **values}
+            task.updated_at = Time.now()
+
+        saved, _ = await self._cas(task_id, None, mutate)
         return saved
 
     async def transition(
@@ -215,8 +298,28 @@ class TaskStore(ABC):
         改写，跨 transition 留旧值），覆盖它会把锚点拨回一格。
         """
         self._check_fields(fields)
+        return await self._transition_guarded(
+            task_id, to, expected_version=expected_version, note=note, **fields
+        )
+
+    async def _transition_guarded(
+        self,
+        task_id: str,
+        to: TaskStatus,
+        *,
+        guard: Callable[[Task], None] | None = None,
+        expected_version: int | None = None,
+        note: str | None = None,
+        stale_before: datetime | None = None,
+        on_committed: Callable[[Task], None] | None = None,
+        **fields: Any,
+    ) -> Task:
+        """transition 的内核：所有权与状态机守卫在每一轮 CAS 中一起复验。"""
+        self._check_fields(fields)
 
         def mutate(task: Task) -> TaskStatus:
+            if guard is not None:
+                guard(task)
             frm = task.status
             assert_transition(frm, to)
 
@@ -225,6 +328,8 @@ class TaskStore(ABC):
             task.status = to
             now = Time.now()
             task.updated_at = now
+            if frm is TaskStatus.PENDING and to is TaskStatus.RUNNING:
+                task._claim_version = task.version + 1
             if to is TaskStatus.RUNNING:
                 task.started_at = task.started_at or now
                 task.finished_at = None
@@ -253,7 +358,12 @@ class TaskStore(ABC):
                     self._anchor_if_missing(task, fields)
             return frm
 
-        saved, frm = await self._cas(task_id, expected_version, mutate)
+        saved, frm = await self._cas(
+            task_id, expected_version, mutate, stale_before=stale_before
+        )
+        if on_committed is not None:
+            # 状态已提交。即使事件写失败，执行器也要用这次认领的身份收尾。
+            on_committed(saved)
         await self._append_event(
             task_id,
             "transition",
@@ -266,6 +376,29 @@ class TaskStore(ABC):
         """续租。跨进程部署时，靠它 + sweep_stale 回收崩溃 worker 留下的僵尸任务。"""
 
         def mutate(task: Task) -> None:
+            task.heartbeat_at = Time.now()
+
+        await self._cas(task_id, None, mutate, bump=False)
+
+    async def _renew_lease(
+        self,
+        task_id: str,
+        worker_id: str,
+        attempts: int,
+        claim_version: int | None = None,
+    ) -> None:
+        """所有权检查参与每轮 CAS，旧尝试不能给接管者续租。"""
+
+        def mutate(task: Task) -> None:
+            if (
+                not task.status.is_active
+                or task.worker_id != worker_id
+                or task.attempts != attempts
+                or (claim_version is not None and task._claim_version != claim_version)
+            ):
+                raise TaskLeaseLost(task_id)
+            if task.status is TaskStatus.CANCELLING:
+                raise TaskCancelled(task_id)
             task.heartbeat_at = Time.now()
 
         await self._cas(task_id, None, mutate, bump=False)
@@ -286,8 +419,13 @@ class TaskStore(ABC):
         now, revived = Time.now(), []
         for task in await self._stale_candidates(lease, now):
             try:
-                await self._reclaim(task)
-            except (InvalidTransition, TaskNotFound, VersionConflict) as exc:
+                await self._reclaim(task, lease)
+            except (
+                InvalidTransition,
+                TaskNotFound,
+                VersionConflict,
+                TaskLeaseLost,
+            ) as exc:
                 # 竞态，不是错误：候选选出来之后、回收动手之前，worker 自己把
                 # 任务推进到了终态（或它被删了）。回收本就是给"没人再推进它"
                 # 的任务兜底，这里恰恰说明不需要兜底。
@@ -308,19 +446,34 @@ class TaskStore(ABC):
             revived.append(task.task_id)
         return revived
 
-    async def _reclaim(self, task: Task) -> None:
+    async def _reclaim(self, task: Task, lease: timedelta) -> None:
         """回收单个心跳超时的任务。竞态由调用方 `sweep_stale` 兜住。
 
-        注意：这里的 `task` 是**候选查询时的快照**。心跳超时意味着那个 worker
-        大概率已经死了，它不可能再抢先写锚点；而 CAS 会自己重读，所以把锚点
-        的计算挪进 transition 内部（与状态变更同一笔 CAS）才是对的 —— 见
-        `transition` 的 `to is PENDING / FAILED` 分支。
+        候选是旧快照，CAS 每轮必须复查状态、所有权和心跳；续跑锚点仍在
+        transition 内按当前 stage 计算，不能从候选反推。
         """
+
+        cutoff = Time.now() - lease
+
+        def guard(current: Task) -> None:
+            beat = current.heartbeat_at or current.started_at or current.updated_at
+            if (
+                current.status is not task.status
+                or current.worker_id != task.worker_id
+                or current.attempts != task.attempts
+                or current._claim_version != task._claim_version
+                or current.max_attempts != task.max_attempts
+                or beat >= cutoff
+            ):
+                raise TaskLeaseLost(task.task_id)
+
         if task.status is TaskStatus.CANCELLING:
             # 用户要的是"停下来"，那就直接给他终态；重排队等于违背原意
-            await self.transition(
+            await self._transition_guarded(
                 task.task_id,
                 TaskStatus.CANCELLED,
+                guard=guard,
+                stale_before=cutoff,
                 error=TaskError(
                     code="cancelled_lease_expired",
                     message="worker 在处理取消的过程中失联",
@@ -335,9 +488,11 @@ class TaskStore(ABC):
             if task.attempts < task.max_attempts
             else TaskStatus.FAILED
         )
-        await self.transition(
+        await self._transition_guarded(
             task.task_id,
             nxt,
+            guard=guard,
+            stale_before=cutoff,
             error=err,
             note="租约过期",
         )
@@ -376,8 +531,21 @@ class TaskStore(ABC):
     async def enter_stage(self, task_id: str, stage: str, **fields: Any) -> Task:
         """进入新阶段：关掉上一条阶段记录，开一条新的。"""
         self._check_fields(fields)
+        return await self._enter_stage_guarded(task_id, stage, **fields)
+
+    async def _enter_stage_guarded(
+        self,
+        task_id: str,
+        stage: str,
+        *,
+        guard: Callable[[Task], None] | None = None,
+        **fields: Any,
+    ) -> Task:
+        self._check_fields(fields)
 
         def mutate(task: Task) -> None:
+            if guard is not None:
+                guard(task)
             self._close_stage(task, "succeeded")
             task.stage = stage
             task.stage_history.append(StageRecord(stage=stage, started_at=Time.now()))
