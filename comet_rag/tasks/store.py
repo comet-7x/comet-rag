@@ -64,10 +64,16 @@ class TaskStore(ABC):
 
     @abstractmethod
     async def _save(
-        self, task: Task, expected_version: int, *, bump: bool = True
+        self,
+        task: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
     ) -> Task:
         """CAS 写入：版本不符抛 VersionConflict；成功则 version += 1。
 
+        回收传入 stale_before 时，存储须在同一写操作复验租约仍然过期。
         `bump=False` 用于**纯运维写入**（目前只有心跳）：它每隔几秒就要写一次，
         若也涨版本号，会把所有 runner 手里的 expected_version 撞失效，
         乐观锁退化成「不停重试」。语义上心跳不属于任务状态的变更。
@@ -158,6 +164,7 @@ class TaskStore(ABC):
         mutate: Callable[[Task], Any],
         *,
         bump: bool = True,
+        stale_before: datetime | None = None,
     ) -> tuple[Task, Any]:
         """执行 CAS 更新。
 
@@ -170,7 +177,17 @@ class TaskStore(ABC):
             self._check_version(task, expected_version)
             extra = mutate(task)
             try:
-                saved = await self._save(task, expected_version=task.version, bump=bump)
+                if stale_before is None:
+                    saved = await self._save(
+                        task, expected_version=task.version, bump=bump
+                    )
+                else:
+                    saved = await self._save(
+                        task,
+                        expected_version=task.version,
+                        bump=bump,
+                        stale_before=stale_before,
+                    )
             except VersionConflict as exc:
                 if expected_version is not None:
                     raise  # 调用方的版本假设，不能替它重试
@@ -253,6 +270,7 @@ class TaskStore(ABC):
         guard: Callable[[Task], None] | None = None,
         expected_version: int | None = None,
         note: str | None = None,
+        stale_before: datetime | None = None,
         **fields: Any,
     ) -> Task:
         """transition 的内核：所有权与状态机守卫在每一轮 CAS 中一起复验。"""
@@ -297,7 +315,9 @@ class TaskStore(ABC):
                     self._anchor_if_missing(task, fields)
             return frm
 
-        saved, frm = await self._cas(task_id, expected_version, mutate)
+        saved, frm = await self._cas(
+            task_id, expected_version, mutate, stale_before=stale_before
+        )
         await self._append_event(
             task_id,
             "transition",
@@ -378,6 +398,8 @@ class TaskStore(ABC):
         transition 内按当前 stage 计算，不能从候选反推。
         """
 
+        cutoff = Time.now() - lease
+
         def guard(current: Task) -> None:
             beat = current.heartbeat_at or current.started_at or current.updated_at
             if (
@@ -385,7 +407,7 @@ class TaskStore(ABC):
                 or current.worker_id != task.worker_id
                 or current.attempts != task.attempts
                 or current.max_attempts != task.max_attempts
-                or Time.now() - beat <= lease
+                or beat >= cutoff
             ):
                 raise TaskLeaseLost(task.task_id)
 
@@ -395,6 +417,7 @@ class TaskStore(ABC):
                 task.task_id,
                 TaskStatus.CANCELLED,
                 guard=guard,
+                stale_before=cutoff,
                 error=TaskError(
                     code="cancelled_lease_expired",
                     message="worker 在处理取消的过程中失联",
@@ -413,6 +436,7 @@ class TaskStore(ABC):
             task.task_id,
             nxt,
             guard=guard,
+            stale_before=cutoff,
             error=err,
             note="租约过期",
         )

@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from comet_rag.core.time import Time
 
 from .models import Task, TaskEvent, TaskStatus
-from .store import TaskNotFound, TaskStore, VersionConflict
+from .store import TaskLeaseLost, TaskNotFound, TaskStore, VersionConflict
 
 
 def _clone(task: Task) -> Task:
@@ -52,7 +53,12 @@ class InMemoryTaskStore(TaskStore):
             return _clone(task) if task else None
 
     async def _save(
-        self, task: Task, expected_version: int, *, bump: bool = True
+        self,
+        task: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
     ) -> Task:
         async with self._lock:
             current = self._tasks.get(task.task_id)
@@ -62,6 +68,10 @@ class InMemoryTaskStore(TaskStore):
                 raise VersionConflict(
                     f"任务 {task.task_id} 版本 {current.version} ≠ 期望 {expected_version}"
                 )
+            if stale_before is not None:
+                beat = current.heartbeat_at or current.started_at or current.updated_at
+                if beat >= stale_before:
+                    raise TaskLeaseLost(task.task_id)
             task.version = expected_version + 1 if bump else expected_version
             self._tasks[task.task_id] = _clone(task)
             return _clone(task)

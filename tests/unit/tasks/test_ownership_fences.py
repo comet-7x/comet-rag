@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -33,7 +33,12 @@ class TakeoverDuringSave(InMemoryTaskStore):
         self.replacement: Task | None = None
 
     async def _save(
-        self, task: Task, expected_version: int, *, bump: bool = True
+        self,
+        task: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
     ) -> Task:
         if self.armed is task.status:
             self.armed = None
@@ -41,7 +46,9 @@ class TakeoverDuringSave(InMemoryTaskStore):
             self.replacement = await self.update(
                 task.task_id, worker_id="replacement", attempts=current.attempts + 1
             )
-        return await super()._save(task, expected_version, bump=bump)
+        return await super()._save(
+            task, expected_version, bump=bump, stale_before=stale_before
+        )
 
 
 @pytest.mark.parametrize(
@@ -165,7 +172,11 @@ async def test_explicit_cancel_recomputes_status_after_a_race(
     raced = False
 
     async def save(
-        candidate: Task, expected_version: int, *, bump: bool = True
+        candidate: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
     ) -> Task:
         nonlocal raced
         if not raced:
