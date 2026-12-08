@@ -25,6 +25,7 @@ from comet_rag.ports import (
     VectorSearchPort,
 )
 from comet_rag.ports.published_index import PublishedFilter, PublishedIndex
+from comet_rag.services._published_read import read_published
 from comet_rag.services.knowledge_base import KnowledgeBaseService
 
 
@@ -251,18 +252,16 @@ class RetrievalService:
     async def _published_recall(self, query: SearchQuery) -> _RecallResult:
         if self._published is None:
             return await self._recall(query)
-        # 回收可能与召回交错。复核指针后才能把同一快照的两路结果交给排序。
-        active = await self._published.aactive_sources(query.kb_id)
-        for _ in range(3):
-            result = await self._recall(query, PublishedFilter(query.filter, active))
-            current = await self._published.aactive_sources(query.kb_id)
-            if current == active:
-                for chunk in result.chunks:
-                    if chunk.id.startswith("v1:"):
-                        chunk.id = chunk.id.rsplit(":", 1)[-1]
-                return result
-            active = current
-        raise RuntimeError("检索期间来源持续切换版本，请重试")
+        result = await read_published(
+            self._published,
+            query.kb_id,
+            query.filter,
+            lambda visible: self._recall(query, visible),
+        )
+        for chunk in result.chunks:
+            if chunk.id.startswith("v1:"):
+                chunk.id = chunk.id.rsplit(":", 1)[-1]
+        return result
 
     async def _recall(
         self, query: SearchQuery, visibility: PublishedFilter | None = None

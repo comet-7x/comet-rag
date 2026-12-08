@@ -308,8 +308,10 @@ class IngestRunner:
                     request.kb_id, filter={"source_id": source_id}
                 )
             else:
-                if claim is None or not chunks:
-                    raise ValueError("发布需要有效认领和非空分块计划")
+                if claim is None:
+                    raise ValueError("发布需要有效认领")
+                if not isinstance(chunks, list):
+                    raise ValueError("发布需要完整的分块列表")
                 revision = RevisionKey(request.kb_id, source_id, uuid4().hex)
                 plan = hashlib.sha256(
                     json.dumps(chunks, ensure_ascii=False).encode()
