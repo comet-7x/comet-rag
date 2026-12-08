@@ -124,3 +124,37 @@ def test_skipped_levels_do_not_turn_a_shallower_heading_into_a_child(
     blocks = MarkdownStructureAnalyzer().analyze(markdown)
     assert [block.heading_path for block in blocks] == expected
     assert "".join(markdown[b.start_char : b.end_char] for b in blocks) == markdown
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "- item",
+        "1. ordered",
+        "> quote",
+        "    code",
+        "***",
+        "<div>raw</div>",
+        "- item\nlazy continuation",
+    ],
+)
+def test_setext_does_not_promote_block_boundaries(boundary: str) -> None:
+    markdown = f"# Parent\n\n{boundary}\n---\nbody\n\n## Next\n"
+    blocks = MarkdownStructureAnalyzer().analyze(markdown)
+    assert [(b.heading_path, b.start_char) for b in blocks] == [
+        (("Parent",), 0),
+        (("Parent", "Next"), markdown.index("## Next")),
+    ]
+    assert "".join(_texts(markdown)) == markdown
+
+
+def test_multiline_setext_spans_the_whole_paragraph() -> None:
+    markdown = "preface\r\n\r\nFirst line\r\nsecond line\r\n====\r\n\r\n## Next\r\n"
+    title = "First line second line"
+    blocks = MarkdownStructureAnalyzer().analyze(markdown)
+    assert [(b.heading_path, b.start_char) for b in blocks] == [
+        ((), 0),
+        ((title,), markdown.index("First line")),
+        ((title, "Next"), markdown.index("## Next")),
+    ]
+    assert "".join(_texts(markdown)) == markdown

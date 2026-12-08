@@ -10,6 +10,14 @@ _ATX_CLOSING = re.compile(r"[ \t]+#+[ \t]*$")
 _FENCE = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})(?P<rest>.*)$")
 _SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?P<marker>=+|-+)[ \t]*$")
 
+_CONTAINER = re.compile(r"^ {0,3}(?:>|(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$))")
+_THEMATIC = re.compile(r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|(?:-[ \t]*){3,})$")
+_HTML_BLOCK = re.compile(
+    r"^ {0,3}<(?:!--|/?(?:address|article|aside|blockquote|div|dl|form|h[1-6]|hr|li|ol|"
+    r"p|pre|script|section|style|table|ul)(?:[ \t>/]|$))",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class _Heading:
@@ -73,8 +81,11 @@ class MarkdownStructureAnalyzer:
         fence_char: str | None = None
         fence_length = 0
 
+        paragraph: list[str] = []
+        paragraph_start = 0
+        container = False
         for index, raw_line in enumerate(lines):
-            line = raw_line.removesuffix("\n")
+            line = raw_line.rstrip("\r\n")
             fence = _FENCE.match(line)
             if fence_char is not None:
                 if (
@@ -87,6 +98,8 @@ class MarkdownStructureAnalyzer:
                     fence_length = 0
                 continue
             if fence is not None:
+                paragraph.clear()
+                container = False
                 marker = fence.group("marker")
                 fence_char = marker[0]
                 fence_length = len(marker)
@@ -94,21 +107,37 @@ class MarkdownStructureAnalyzer:
 
             atx = _ATX_HEADING.match(line)
             if atx is not None:
+                paragraph.clear()
+                container = False
                 title = _ATX_CLOSING.sub("", atx.group("title") or "").strip()
                 headings.append(_Heading(starts[index], len(atx.group("marks")), title))
                 continue
 
-            if index + 1 >= len(lines) or not line.strip():
+            if not line.strip():
+                paragraph.clear()
+                container = False
                 continue
-            underline = _SETEXT_UNDERLINE.match(lines[index + 1].removesuffix("\n"))
-            if underline is not None:
-                headings.append(
-                    _Heading(
-                        starts[index],
-                        1 if underline.group("marker")[0] == "=" else 2,
-                        line.strip(),
-                    )
-                )
+
+            underline = _SETEXT_UNDERLINE.fullmatch(line)
+            if underline and paragraph:
+                level = 1 if underline.group("marker").startswith("=") else 2
+                headings.append(_Heading(paragraph_start, level, " ".join(paragraph)))
+                paragraph.clear()
+                continue
+            if _THEMATIC.fullmatch(line):
+                paragraph.clear()
+                container = False
+                continue
+            if _CONTAINER.match(line) or _HTML_BLOCK.match(line):
+                paragraph.clear()
+                container = True
+                continue
+            # 引用或列表的惰性续行仍属原来的块。缩进代码也不能开启标题段落。
+            if container or (not paragraph and line.startswith(("    ", "\\t"))):
+                continue
+            if not paragraph:
+                paragraph_start = starts[index]
+            paragraph.append(line.strip())
 
         return headings
 
