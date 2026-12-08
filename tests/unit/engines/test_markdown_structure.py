@@ -133,6 +133,7 @@ def test_skipped_levels_do_not_turn_a_shallower_heading_into_a_child(
         "1. ordered",
         "> quote",
         "    code",
+        "\tcode",
         "***",
         "<div>raw</div>",
         "- item\nlazy continuation",
