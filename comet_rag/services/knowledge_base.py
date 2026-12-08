@@ -14,6 +14,8 @@ from comet_rag.ports.knowledge_base import (
     KnowledgeBaseExists,
     KnowledgeBaseRepository,
 )
+from comet_rag.ports.published_index import PublishedIndex
+from comet_rag.services._published_read import read_published
 
 
 class KnowledgeBaseSpec(BaseModel):
@@ -62,11 +64,13 @@ class KnowledgeBaseService:
         vector_store: BaseVectorStore,
         embedding_model: str,
         embedding_dim: int,
+        published_index: PublishedIndex | None = None,
     ) -> None:
         self._repo = repository
         self._store = vector_store
         self._model = embedding_model
         self._dim = embedding_dim
+        self._published = published_index
 
     async def create(self, spec: KnowledgeBaseSpec) -> KnowledgeBaseView:
         """建库。**幂等**：已存在且模型一致则原样返回。
@@ -147,7 +151,15 @@ class KnowledgeBaseService:
 
     async def _view(self, kb: KnowledgeBase) -> KnowledgeBaseView:
         try:
-            count = await self._store.acount(kb.kb_id)
+            if self._published is None:
+                count = await self._store.acount(kb.kb_id)
+            else:
+                count = await read_published(
+                    self._published,
+                    kb.kb_id,
+                    None,
+                    lambda visible: self._store.acount(kb.kb_id, filter=visible),
+                )
         except Exception as exc:  # noqa: BLE001 —— 统计失败不该让查询整个失败
             logger.warning(f"统计 kb={kb.kb_id} 的 chunk 数失败：{exc!r}")
             count = -1

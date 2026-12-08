@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from comet_rag.core.time import Time
 from comet_rag.infrastructure.persistence.sql.models import TaskEventRow, TaskRow
 from comet_rag.infrastructure.persistence.sql.session import Database, affected_rows
 from comet_rag.tasks.models import Task, TaskEvent, TaskStatus
-from comet_rag.tasks.store import TaskNotFound, TaskStore, VersionConflict
+from comet_rag.tasks.store import (
+    TaskLeaseLost,
+    TaskNotFound,
+    TaskStore,
+    VersionConflict,
+)
 
 #: 这些字段在 Task 上是复杂结构，落库走 JSON 列。
 _JSON_FIELDS = ("request", "context", "result", "stage_history", "error")
@@ -66,8 +73,14 @@ def _to_task(row: TaskRow) -> Task:
 
 
 class PostgresTaskStore(TaskStore):
-    def __init__(self, database: Database) -> None:
+    def __init__(
+        self,
+        database: Database,
+        *,
+        on_success: Callable[[AsyncSession, Task], Awaitable[None]] | None = None,
+    ) -> None:
         self._db = database
+        self._on_success = on_success
 
     # ── 存取原语 ───────────────────────────────────────────────────────────
 
@@ -101,11 +114,49 @@ class PostgresTaskStore(TaskStore):
         self, task: Task, expected_version: int, *, bump: bool = True
     ) -> Task:
         next_version = expected_version + 1 if bump else expected_version
-        values = {**_to_columns(task), "version": next_version}
 
         async with self._db.transaction() as session:
             # 比较与写入必须在同一条语句里。分成"先查后写"会留出窗口，
             # 两个请求可能都读到同一个版本号、都认为自己该赢。
+            # 发布指针使用同一事务中的认领代际。普通进度或心跳不会更换它。
+            claiming = False
+            completing = (
+                self._on_success is not None and task.status is TaskStatus.SUCCEEDED
+            )
+            if (
+                self._on_success is not None
+                and bump
+                and task.status in (TaskStatus.RUNNING, TaskStatus.SUCCEEDED)
+            ):
+                current = (
+                    await session.execute(
+                        select(TaskRow.status, TaskRow.result)
+                        .where(
+                            TaskRow.task_id == task.task_id,
+                            TaskRow.version == expected_version,
+                        )
+                        .with_for_update()
+                    )
+                ).one_or_none()
+                prior = current[0] if current else None
+                if (
+                    completing
+                    and current
+                    and prior == TaskStatus.SUCCEEDED.value
+                    and task.result != current[1]
+                ):
+                    raise TaskLeaseLost(task.task_id)
+                claiming = (
+                    task.status is TaskStatus.RUNNING
+                    and prior == TaskStatus.PENDING.value
+                )
+                if (
+                    completing
+                    and prior in (TaskStatus.RUNNING.value, TaskStatus.CANCELLING.value)
+                    and self._on_success is not None
+                ):
+                    await self._on_success(session, task)
+            values = {**_to_columns(task), "version": next_version}
             result = await session.execute(
                 update(TaskRow)
                 .where(
@@ -122,6 +173,18 @@ class PostgresTaskStore(TaskStore):
                     raise TaskNotFound(task.task_id)
                 raise VersionConflict(
                     f"任务 {task.task_id} 版本 {current.version} ≠ 期望 {expected_version}"
+                )
+
+            if claiming:
+                session.add(
+                    TaskEventRow(
+                        task_id=task.task_id,
+                        seq=-next_version,
+                        at=task.updated_at,
+                        type="claim",
+                        message="",
+                        data={},
+                    )
                 )
 
         task.version = next_version
@@ -190,7 +253,7 @@ class PostgresTaskStore(TaskStore):
             next_seq = (
                 await session.execute(
                     select(func.coalesce(func.max(TaskEventRow.seq), 0) + 1).where(
-                        TaskEventRow.task_id == task_id
+                        TaskEventRow.task_id == task_id, TaskEventRow.seq > 0
                     )
                 )
             ).scalar_one()
@@ -221,7 +284,7 @@ class PostgresTaskStore(TaskStore):
                     select(TaskEventRow)
                     .where(
                         TaskEventRow.task_id == task_id,
-                        TaskEventRow.seq > after_seq,
+                        TaskEventRow.seq > max(after_seq, 0),
                     )
                     .order_by(TaskEventRow.seq)
                 )

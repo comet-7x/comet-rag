@@ -1,7 +1,7 @@
 """应用配置模型及跨字段约束。"""
 
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -352,6 +352,7 @@ class BackendsConfig(BaseModel):
     端到端测试始终在保护"的前提。
     """
 
+    index_versions: Literal["off", "read", "write"] = "off"
     vector_store: Backend = Field(default=Backend.MEMORY, description="memory | milvus")
     task_store: Backend = Field(default=Backend.MEMORY, description="memory | postgres")
     task_executor: Backend = Field(
