@@ -120,10 +120,13 @@ class TaskStore(ABC):
         return self._claim_locks.setdefault(task_id, asyncio.Lock())
 
     @asynccontextmanager
-    async def _hold_claim(self, task_id: str, timeout: float) -> AsyncIterator[Task]:
+    async def _hold_claim(
+        self, task_id: str, timeout: float, check: Callable[[Task], None]
+    ) -> AsyncIterator[None]:
         """同一任务的撤销或换代与外部收尾互斥；取消受理与续租仍可进行。"""
         async with self._claim_lock(task_id):
-            yield await self.require(task_id)
+            check(await self.require(task_id))
+            yield
 
     async def _save_claim_change(
         self, task: Task, expected_version: int, **options: Any

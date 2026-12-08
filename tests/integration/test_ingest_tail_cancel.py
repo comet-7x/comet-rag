@@ -8,8 +8,6 @@ from unittest.mock import AsyncMock
 import pytest
 from arq import ArqRedis
 from arq.jobs import Job
-from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
 
 from comet_rag.engines.pipelines import PipelineConfig, PipelineHooks
 from comet_rag.infrastructure.persistence.sql import Database
@@ -145,16 +143,16 @@ async def test_shrinking_ingest_owns_final_cleanup(
                     while not runner_task.cancelling():
                         await asyncio.sleep(0)
             if phase == "delete":
-                # 用独立连接尝试撤销认领。删尾返回前，数据库必须拒绝它取得排他锁。
+                # 即使独立连接能读写任务表，换代也须等待已登记的外部删除结束。
                 other_db = Database(postgres_dsn, pool_size=1, max_overflow=0)
                 try:
-                    async with other_db.transaction() as session:
-                        await session.execute(text("SET lock_timeout = '150ms'"))
-                    with pytest.raises(DBAPIError) as blocked:
-                        await PostgresTaskStore(other_db).transition(
-                            task.task_id, TaskStatus.CANCELLED
-                        )
-                    assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
+                    other = PostgresTaskStore(other_db)
+                    with pytest.raises(TimeoutError):
+                        async with asyncio.timeout(0.25):
+                            await other.transition(task.task_id, TaskStatus.CANCELLED)
+                    assert (
+                        await other.require(task.task_id)
+                    ).status is TaskStatus.CANCELLING
                 finally:
                     await other_db.aclose()
             if phase == "new-claim":
@@ -197,3 +195,70 @@ async def test_shrinking_ingest_owns_final_cleanup(
     finally:
         release.set()
         unregister(INGEST_KIND)
+
+
+async def test_slow_cleanup_leaves_single_connection_for_renewal(
+    postgres_dsn: str,
+    database: Database,
+    pool: ArqRedis,
+    store: InMemoryVectorStore,
+    kb_service: KnowledgeBaseService,
+    loader: StubLoader,
+    model: FakeEmbeddingModel,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_db = Database(postgres_dsn, pool_size=1, max_overflow=0)
+    worker_tasks = PostgresTaskStore(worker_db)
+    tasks = PostgresTaskStore(database)
+    queue = _fresh_queue()
+    producer = ArqExecutor(tasks, pool=pool, queue_name=queue)
+    consumer = ArqExecutor(worker_tasks, pool=pool, queue_name=queue)
+    service = TaskService(tasks, producer)
+
+    async def finish(task_id: str) -> TaskStatus:
+        await Job(producer.job_id_for(task_id, 0), pool, _queue_name=queue).result(
+            timeout=55, poll_delay=0.05
+        )
+        return (await tasks.require(task_id)).status
+
+    await kb_service.create(KnowledgeBaseSpec(kb_id=KB))
+    register_ingest_runner(
+        IngestRunner(
+            embedding_model=model,
+            vector_store=store,
+            knowledge_base=kb_service,
+            loader=loader,
+            config=PipelineConfig(embed_batch_size=2),
+        )
+    )
+    try:
+        async with _running(_make_worker(pool, queue, consumer, max_jobs=2)):
+            seed = await service.submit(INGEST_KIND, request())
+            assert await finish(seed.task_id) is TaskStatus.SUCCEEDED
+            assert await store.acount(KB) == 3
+
+            @PipelineHooks.chunker(STUB_TYPE)
+            def one(*args):
+                return ["v2-only"]
+
+            delete = store.adelete
+
+            async def slow_delete(*args, **kwargs):
+                # 保持默认十秒心跳；用独立连接确认续租在删尾返回前已经提交。
+                before = (await tasks.require(task.task_id)).heartbeat_at
+                await asyncio.sleep(21)
+                after = (await tasks.require(task.task_id)).heartbeat_at
+                assert before is not None and after is not None and after > before
+                return await delete(*args, **kwargs)
+
+            monkeypatch.setattr(store, "adelete", slow_delete)
+            renew = AsyncMock(wraps=worker_tasks._renew_lease)
+            monkeypatch.setattr(worker_tasks, "_renew_lease", renew)
+            task = await service.submit(INGEST_KIND, request())
+            assert await finish(task.task_id) is TaskStatus.SUCCEEDED
+            assert renew.await_count >= 2
+            hits = await store.asearch(KB, [1.0, 1.0, 1.0], top_k=10)
+            assert [hit.text for hit in hits] == ["v2-only"]
+    finally:
+        unregister(INGEST_KIND)
+        await worker_db.aclose()

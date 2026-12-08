@@ -16,7 +16,8 @@ from sqlalchemy import text
 
 from comet_rag.infrastructure.persistence.sql import Database
 from comet_rag.infrastructure.persistence.task_store.postgres import PostgresTaskStore
-from comet_rag.tasks import TaskStatus, TaskStore, VersionConflict
+from comet_rag.tasks import TaskContext, TaskStatus, TaskStore, VersionConflict
+from comet_rag.tasks.store import TaskLeaseLost
 from tests.contracts.task_store import TaskStoreContract
 from tests.integration.conftest import truncate_tables
 
@@ -161,3 +162,55 @@ async def test_concurrent_events_get_distinct_sequence_numbers(
     seqs = [e.seq for e in events]
     assert len(seqs) == len(set(seqs)), f"出现重号：{seqs}"
     assert seqs == sorted(seqs)
+
+
+async def test_expired_cleanup_receipt_cannot_release_successor(
+    store: TaskStore, database: Database
+) -> None:
+    task = await store.create("cleanup-handoff")
+    first = await store.transition(
+        task.task_id, TaskStatus.RUNNING, worker_id="same", attempts=1
+    )
+    ctx = TaskContext(store, task.task_id, worker_id="same", attempts=1)
+    ctx._claim_version = first._claim_version
+    old = ctx.hold_claim_for_cleanup(5)
+    async with old:
+        # 将数据库中的截止时间移到过去；无需用 sleep 猜测换代的时刻。
+        async with database.transaction() as session:
+            await session.execute(
+                text(
+                    "UPDATE task_events SET at = clock_timestamp() - interval '1 second' "
+                    "WHERE task_id = :task AND seq = 0"
+                ),
+                {"task": task.task_id},
+            )
+        await store.transition(task.task_id, TaskStatus.PENDING)
+        next_claim = await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="same", attempts=1
+        )
+        with pytest.raises(TaskLeaseLost):
+            async with ctx.hold_claim_for_cleanup(5):
+                pytest.fail("过期认领不得启动清理")
+        successor = TaskContext(store, task.task_id, worker_id="same", attempts=1)
+        successor._claim_version = next_claim._claim_version
+        active, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_successor() -> None:
+            async with successor.hold_claim_for_cleanup(5):
+                active.set()
+                await release.wait()
+
+        current = asyncio.create_task(hold_successor())
+        await asyncio.wait_for(active.wait(), 2)
+    try:
+        # 旧回执已返回。新登记仍阻止实际终态写入；私有标记不进入公开事件流。
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await store.transition(task.task_id, TaskStatus.SUCCEEDED)
+        assert all(e.seq > 0 for e in await store.events(task.task_id, after_seq=-100))
+    finally:
+        release.set()
+        await current
+    assert (
+        await store.transition(task.task_id, TaskStatus.SUCCEEDED)
+    ).status is TaskStatus.SUCCEEDED
