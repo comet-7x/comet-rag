@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from comet_rag.core.concurrency import Overloaded
 from comet_rag.core.logging import logger
@@ -64,6 +65,19 @@ class IngestRequest(BaseModel):
     metadata: dict[str, Any] = Field(
         default_factory=dict, description="附加到每个 chunk 的额外元数据"
     )
+
+    @field_validator("metadata")
+    @classmethod
+    def bounded_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # metadata会复制到每个块；入口限长不能代替JSON解析器/反向代理的请求体限制。
+        # Any用于兼容调用方的JSON值，非JSON对象和非有限数字在持久化前明确拒绝。
+        try:
+            raw = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("入库metadata必须是有限JSON对象") from exc
+        if len(raw) > 64 * 1024:
+            raise ValueError("入库metadata超过64KiB")
+        return value
 
 
 @dataclass(slots=True)
