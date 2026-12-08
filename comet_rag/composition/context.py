@@ -12,6 +12,7 @@ from comet_rag.engines.pipelines import HookProvider
 from comet_rag.infrastructure.sources import AutoLoader
 from comet_rag.ports import BaseVectorStore, EmbeddingPort, RerankerPort
 from comet_rag.ports.knowledge_base import KnowledgeBaseRepository
+from comet_rag.ports.published_index import PublishedIndex
 from comet_rag.services.ingestion import (
     DEFAULT_MAX_CHUNK_CONTEXT_BYTES,
     IngestRunner,
@@ -57,6 +58,8 @@ class Context:
     max_chunk_context_bytes: int = DEFAULT_MAX_CHUNK_CONTEXT_BYTES
     #: 仅在 task_store/kb 用 postgres 时存在。关停时要 dispose 连接池。
     database: Any = None
+    published_index: PublishedIndex | None = None
+    pause_index_writes: bool = False
     #: 需要在关停时释放、但不属于上面任何一类的资源（按注册顺序逆序关闭）
     _extra_closers: list[Any] = field(default_factory=list)
     #: 先撤销引用外围资源的注册，再真正关闭资源。
@@ -134,6 +137,8 @@ def wire_runners(context: Context, *, ingest_config: Any = None) -> None:
             vector_store=context.vector_store,
             knowledge_base=context.knowledge_base,
             loader=loader,
+            published_index=context.published_index,
+            pause_index_writes=context.pause_index_writes,
             config=ingest_config,
             hooks=context.pipeline_hooks,
             max_extracted_text_bytes_by_type=context.extracted_text_limits,

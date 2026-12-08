@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -270,3 +271,23 @@ async def test_delete_drops_vectors_before_metadata(
     await service.delete("kb-1")
 
     assert order == ["vectors", "metadata"]
+
+
+async def test_count_reports_unknown_after_three_unstable_reads(
+    repo, store, service, monkeypatch
+):
+    await service.create(KnowledgeBaseSpec(kb_id="kb"))
+    published = AsyncMock()
+    published.aactive_sources.side_effect = [{"source": str(i)} for i in range(4)]
+    counted = AsyncMock(return_value=17)
+    monkeypatch.setattr(store, "acount", counted)
+    reader = KnowledgeBaseService(
+        repository=repo,
+        vector_store=store,
+        embedding_model=MODEL,
+        embedding_dim=DIM,
+        published_index=published,
+    )
+    assert (await reader.get("kb")).chunk_count == -1
+    assert counted.await_count == 3
+    assert published.aactive_sources.await_count == 4

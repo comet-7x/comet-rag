@@ -429,10 +429,33 @@ def build_context(
     却会去连真实服务。有了这些参数，测试无需 monkeypatch 就能用同一条装配路径，
     也就真正测到了装配逻辑本身。
     """
+    versioned = config.backends.index_versions != "off"
+    if versioned and (
+        config.backends.task_store is not Backend.POSTGRES
+        or config.backends.vector_store is not Backend.MILVUS
+        or any(x is not None for x in (task_store, vector_store, kb_repository))
+    ):
+        raise ValueError("索引发布需要同一 PostgreSQL 的任务与文档仓储及真实 Milvus")
     needs_database = config.backends.task_store is Backend.POSTGRES and (
         task_store is None or kb_repository is None
     )
     database = build_database(config) if needs_database else None
+    published = None
+    if versioned:
+        from comet_rag.infrastructure.persistence.document_store.postgres import (
+            PostgresDocumentStore,  # noqa: PLC0415
+        )
+
+        if database is None:
+            raise ValueError("发布索引缺少 PostgreSQL 连接")
+        published = PostgresDocumentStore(database)
+        from comet_rag.infrastructure.persistence.task_store.postgres import (
+            PostgresTaskStore,  # noqa: PLC0415
+        )
+
+        task_store = PostgresTaskStore(
+            database, on_success=published.publish_task_result
+        )
 
     source_policy = build_source_policy(config.ingest_policy)
     if ingest_loader is None:
@@ -489,6 +512,7 @@ def build_context(
 
     embedding_settings = config.infrastructure_config.embedding_model
     knowledge_base = KnowledgeBaseService(
+        published_index=published,
         repository=kb_repository,
         vector_store=vector_store,
         embedding_model=embedding_settings.model_name,
@@ -510,6 +534,7 @@ def build_context(
             task_store, task_executor, max_backlog=config.limits.max_backlog
         ),
         retrieval=RetrievalService(
+            published_index=published,
             embedding_model=embedding_model,
             vector_store=vector_store,
             keyword_search=(
@@ -524,6 +549,8 @@ def build_context(
         embedding_dim=embedding_settings.dim,
         pipeline_hooks=pipeline_hooks,
         database=database,
+        published_index=published,
+        pause_index_writes=config.backends.index_versions == "read",
         model_gate=gate,
         degradation=degradation,
         source_policy=source_policy,
