@@ -161,6 +161,14 @@ class TaskStoreContract:
         )
         assert [t.task_id for t in second] == ids[2:]
 
+    async def test_public_transition_rejects_internal_lease_cutoff(
+        self, store: TaskStore
+    ) -> None:
+        task = await store.create("invalid-transition-field")
+        with pytest.raises(ValueError, match="stale_before"):
+            await store.transition(task.task_id, TaskStatus.RUNNING, stale_before=None)
+        assert await store.require(task.task_id) == task
+
     async def test_reclaim_does_not_use_heartbeat_from_old_candidate(
         self,
         store: TaskStore,
