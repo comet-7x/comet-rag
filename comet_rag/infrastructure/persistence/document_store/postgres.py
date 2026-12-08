@@ -14,6 +14,8 @@ from comet_rag.infrastructure.persistence.sql.models import (
     DocumentParentRow,
     DocumentRevisionRow,
     DocumentRow,
+    TaskEventRow,
+    TaskRow,
 )
 from comet_rag.infrastructure.persistence.sql.session import Database
 from comet_rag.ports.document_store import (
@@ -30,6 +32,9 @@ from comet_rag.ports.document_store import (
     StoredParent,
     StoredRevision,
 )
+from comet_rag.tasks.models import Task
+from comet_rag.tasks.runner import TaskCancelled
+from comet_rag.tasks.store import TaskLeaseLost
 
 from ._validation import assert_complete_parent_chain
 
@@ -128,6 +133,22 @@ def _require_positive_limit(limit: int) -> None:
         raise ValueError("limit 必须是正整数")
 
 
+async def _require_claim(session: AsyncSession, task_id: str, version: int) -> None:
+    # 先锁任务，再读代际。快照必须包含任何刚释放任务锁的新认领。
+    status = await session.scalar(
+        select(TaskRow.status).where(TaskRow.task_id == task_id).with_for_update()
+    )
+    current = await session.scalar(
+        select(-func.min(TaskEventRow.seq)).where(
+            TaskEventRow.task_id == task_id, TaskEventRow.seq < 0
+        )
+    )
+    if current == version and status == "cancelling":
+        raise TaskCancelled(task_id)
+    if status != "running" or current != version:
+        raise TaskLeaseLost(task_id)
+
+
 class PostgresDocumentStore(DocumentStore):
     """依赖注入的 Database 由组合根持有，本适配器不会越权关闭它。"""
 
@@ -135,8 +156,22 @@ class PostgresDocumentStore(DocumentStore):
         self._db = database
 
     async def areserve_revision(self, draft: RevisionDraft) -> StoredRevision:
+        return await self._reserve(draft, claim=None)
+
+    async def areserve_for_claim(
+        self, draft: RevisionDraft, claim_version: int
+    ) -> StoredRevision:
+        if draft.task_id is None:
+            raise RevisionConflict(draft.key, "缺少写任务")
+        return await self._reserve(draft, claim=(draft.task_id, claim_version))
+
+    async def _reserve(
+        self, draft: RevisionDraft, *, claim: tuple[str, int] | None
+    ) -> StoredRevision:
         try:
             async with self._db.transaction() as session:
+                if claim is not None:
+                    await _require_claim(session, *claim)
                 now = Time.utcnow()
                 await session.execute(
                     pg_insert(DocumentRow)
@@ -331,71 +366,170 @@ class PostgresDocumentStore(DocumentStore):
             await session.flush()
             return _to_revision(row)
 
+    async def arollback_index(self, current: RevisionKey) -> RevisionKey:
+        """恢复上一个尚未回收的版本。来源上正在准备的写入必须重新预留。"""
+        async with self._db.transaction() as session:
+            doc = await session.scalar(
+                select(DocumentRow)
+                .where(
+                    DocumentRow.kb_id == current.kb_id,
+                    DocumentRow.source_id == current.source_id,
+                )
+                .with_for_update()
+            )
+            if doc is None or doc.active_revision_id != current.revision_id:
+                raise RevisionConflict(current, "当前发布指针已变化")
+            active = await _revision_row(session, current, for_update=True)
+            if not active.replaces_revision_id:
+                raise RevisionConflict(current, "无可恢复的已发布版本")
+            key = RevisionKey(
+                current.kb_id, current.source_id, active.replaces_revision_id
+            )
+            previous = await _revision_row(session, key, for_update=True)
+            if (
+                previous.status != RevisionStatus.RETIRED.value
+                or previous.metadata_.get("index_layout") != "v1"
+            ):
+                raise RevisionConflict(key, "前一版本不在保留窗口")
+            now = Time.utcnow()
+            active.status = RevisionStatus.RETIRED.value
+            active.updated_at = now
+            await session.flush([active])
+            previous.status = RevisionStatus.ACTIVE.value
+            previous.updated_at = now
+            doc.active_revision_id = key.revision_id
+            doc.next_generation += 1
+            doc.source, doc.file_type, doc.metadata_ = (
+                previous.source,
+                previous.file_type,
+                dict(previous.metadata_),
+            )
+            doc.updated_at = now
+            return key
+
+    async def aindex_manifest(self, key: RevisionKey) -> StoredRevision:
+        async with self._db.session() as session:
+            row = await _revision_row(session, key)
+            if row.metadata_.get("index_layout") != "v1":
+                raise RevisionConflict(key, "该 manifest 不属于版本化索引")
+            return _to_revision(row)
+
+    async def aactive_sources(self, kb_id: str) -> dict[str, str]:
+        async with self._db.session() as session:
+            rows = await session.execute(
+                select(
+                    DocumentRow.source_id,
+                    DocumentRevisionRow.revision_id,
+                    DocumentRevisionRow.metadata_,
+                )
+                .join(
+                    DocumentRevisionRow,
+                    DocumentRevisionRow.revision_id == DocumentRow.active_revision_id,
+                )
+                .where(DocumentRow.kb_id == kb_id)
+            )
+            active = {}
+            for source, revision, metadata in rows.tuples():
+                if metadata.get("index_layout") != "v1":
+                    raise RevisionConflict(
+                        RevisionKey(kb_id, source, revision), "来源使用了不同的索引格式"
+                    )
+                active[source] = revision
+            return active
+
+    async def publish_task_result(self, session: AsyncSession, task: Task) -> None:
+        """由 PostgreSQL 任务成功 CAS 调用；指针与结果一起提交或回滚。"""
+        if task.kind != "ingest":
+            return
+        if not isinstance(task.result, dict) or not task.result.get("index_revision"):
+            raise ValueError("版本化入库的成功结果缺少 revision")
+        key = RevisionKey(
+            task.result["kb_id"],
+            task.result["source_id"],
+            task.result["index_revision"],
+        )
+        row = await _revision_row(session, key)
+        version = row.metadata_.get("index_claim")
+        if row.task_id != task.task_id or not isinstance(version, int):
+            raise RevisionConflict(key, "manifest 与写任务不匹配")
+        await _require_claim(session, task.task_id, version)
+        await self._activate(session, key, managed=True)
+        task.context.pop("chunks", None)
+
     async def aactivate_revision(self, revision: RevisionKey) -> Activation:
         async with self._db.transaction() as session:
-            document = (
+            return await self._activate(session, revision, managed=False)
+
+    async def _activate(
+        self, session: AsyncSession, revision: RevisionKey, *, managed: bool
+    ) -> Activation:
+        document = (
+            await session.execute(
+                select(DocumentRow)
+                .where(
+                    DocumentRow.kb_id == revision.kb_id,
+                    DocumentRow.source_id == revision.source_id,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if document is None:
+            raise RevisionNotFound(revision)
+        target = await _revision_row(session, revision, for_update=True)
+        if managed != (target.metadata_.get("index_layout") == "v1"):
+            raise RevisionConflict(revision, "版本化索引只允许从写任务成功事务发布")
+        if managed and target.generation != document.next_generation:
+            raise RevisionConflict(
+                revision, "来源已有更新的写入或 revision 属于其他任务"
+            )
+        status = RevisionStatus(target.status)
+        if (
+            status is RevisionStatus.ACTIVE
+            and document.active_revision_id == revision.revision_id
+        ):
+            return Activation(
+                active=_to_revision(target),
+                previous_revision_id=target.replaces_revision_id,
+                already_active=True,
+            )
+        if status is not RevisionStatus.READY:
+            raise RevisionNotReady(revision, f"当前状态为 {status}")
+
+        previous_id = document.active_revision_id
+        previous: DocumentRevisionRow | None = None
+        if previous_id is not None:
+            previous = (
                 await session.execute(
-                    select(DocumentRow)
-                    .where(
-                        DocumentRow.kb_id == revision.kb_id,
-                        DocumentRow.source_id == revision.source_id,
-                    )
+                    select(DocumentRevisionRow)
+                    .where(DocumentRevisionRow.revision_id == previous_id)
                     .with_for_update()
                 )
-            ).scalar_one_or_none()
-            if document is None:
-                raise RevisionNotFound(revision)
-            target = await _revision_row(session, revision, for_update=True)
-            status = RevisionStatus(target.status)
-            if (
-                status is RevisionStatus.ACTIVE
-                and document.active_revision_id == revision.revision_id
-            ):
-                return Activation(
-                    active=_to_revision(target),
-                    previous_revision_id=target.replaces_revision_id,
-                    already_active=True,
+            ).scalar_one()
+            if previous.generation >= target.generation:
+                raise StaleRevision(
+                    revision,
+                    generation=target.generation,
+                    active_generation=previous.generation,
                 )
-            if status is not RevisionStatus.READY:
-                raise RevisionNotReady(revision, f"当前状态为 {status}")
 
-            previous_id = document.active_revision_id
-            previous: DocumentRevisionRow | None = None
-            if previous_id is not None:
-                previous = (
-                    await session.execute(
-                        select(DocumentRevisionRow)
-                        .where(DocumentRevisionRow.revision_id == previous_id)
-                        .with_for_update()
-                    )
-                ).scalar_one()
-                if previous.generation >= target.generation:
-                    raise StaleRevision(
-                        revision,
-                        generation=target.generation,
-                        active_generation=previous.generation,
-                    )
-
-            now = Time.utcnow()
-            if previous is not None:
-                previous.status = RevisionStatus.RETIRED.value
-                previous.updated_at = now
-                # active partial unique index 不是 deferrable；先让旧行退出索引，
-                # 再激活新行。两次 flush 仍在同一个事务里，对外没有空窗。
-                await session.flush([previous])
-            target.status = RevisionStatus.ACTIVE.value
-            target.replaces_revision_id = previous_id
-            target.activated_at = now
-            target.updated_at = now
-            document.active_revision_id = revision.revision_id
-            document.source = target.source
-            document.file_type = target.file_type
-            document.metadata_ = dict(target.metadata_)
-            document.updated_at = now
-            await session.flush()
-            return Activation(
-                active=_to_revision(target), previous_revision_id=previous_id
-            )
+        now = Time.utcnow()
+        if previous is not None:
+            previous.status = RevisionStatus.RETIRED.value
+            previous.updated_at = now
+            # active partial unique index 不是 deferrable；先让旧行退出索引，
+            # 再激活新行。两次 flush 仍在同一个事务里，对外没有空窗。
+            await session.flush([previous])
+        target.status = RevisionStatus.ACTIVE.value
+        target.replaces_revision_id = previous_id
+        target.activated_at = now
+        target.updated_at = now
+        document.active_revision_id = revision.revision_id
+        document.source = target.source
+        document.file_type = target.file_type
+        document.metadata_ = dict(target.metadata_)
+        document.updated_at = now
+        await session.flush()
+        return Activation(active=_to_revision(target), previous_revision_id=previous_id)
 
     async def aget_active_revisions(
         self, kb_id: str, source_ids: Sequence[str]

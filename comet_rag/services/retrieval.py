@@ -24,6 +24,7 @@ from comet_rag.ports import (
     SearchHit,
     VectorSearchPort,
 )
+from comet_rag.ports.published_index import PublishedFilter, PublishedIndex
 from comet_rag.services.knowledge_base import KnowledgeBaseService
 
 
@@ -176,9 +177,11 @@ class RetrievalService:
         knowledge_base: KnowledgeBaseService | None = None,
         reranker: RerankerPort | None = None,
         degradation: DegradationController | None = None,
+        published_index: PublishedIndex | None = None,
     ) -> None:
         self._embedding_model = embedding_model
         self._vector_store = vector_store
+        self._published = published_index
         self._keyword_search = keyword_search
         self._knowledge_base = knowledge_base
         self._reranker = reranker
@@ -199,7 +202,7 @@ class RetrievalService:
         if level == "NORMAL":
             level = None
 
-        recall = await self._recall(query)
+        recall = await self._published_recall(query)
         candidates = recall.chunks
         if not candidates:
             return RetrievalResult(
@@ -245,12 +248,32 @@ class RetrievalService:
             degradations=degradations,
         )
 
-    async def _recall(self, query: SearchQuery) -> _RecallResult:
+    async def _published_recall(self, query: SearchQuery) -> _RecallResult:
+        if self._published is None:
+            return await self._recall(query)
+        # 回收可能与召回交错。复核指针后才能把同一快照的两路结果交给排序。
+        active = await self._published.aactive_sources(query.kb_id)
+        for _ in range(3):
+            result = await self._recall(query, PublishedFilter(query.filter, active))
+            current = await self._published.aactive_sources(query.kb_id)
+            if current == active:
+                for chunk in result.chunks:
+                    if chunk.id.startswith("v1:"):
+                        chunk.id = chunk.id.rsplit(":", 1)[-1]
+                return result
+            active = current
+        raise RuntimeError("检索期间来源持续切换版本，请重试")
+
+    async def _recall(
+        self, query: SearchQuery, visibility: PublishedFilter | None = None
+    ) -> _RecallResult:
         # 与入库路径使用同一条 A12 模型守卫。同维度的不同模型不会触发向量库
         # 报错，却会在不兼容的语义空间中比较向量，结果只会静默变差。
         if self._knowledge_base is not None:
             await self._knowledge_base.resolve_for_search(query.kb_id)
-        filter = _normalize_filter(query.filter)
+        filter = (
+            visibility if visibility is not None else _normalize_filter(query.filter)
+        )
         fetch_k = query.effective_fetch_k()
 
         if query.mode is SearchMode.DENSE:

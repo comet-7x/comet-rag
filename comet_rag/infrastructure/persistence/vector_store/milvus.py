@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from pymilvus import (
     AsyncMilvusClient,
@@ -28,6 +28,7 @@ from comet_rag.ports import (
     SearchHit,
     VectorRecord,
 )
+from comet_rag.ports.published_index import PublishedFilter
 
 _ID = "id"
 _TEXT = "text"
@@ -88,6 +89,17 @@ def _quote(value: Any) -> str:
     return f'"{escaped}"'
 
 
+class _ReadOptions(TypedDict, total=False):
+    consistency_level: str
+
+
+def _read_options(filter: Filter | None) -> _ReadOptions:
+    # 已有 collection 可能使用 Session。跨 worker 读最新发布必须逐请求指定一致性。
+    return (
+        {"consistency_level": "Strong"} if isinstance(filter, PublishedFilter) else {}
+    )
+
+
 def build_expression(filter: Filter | None) -> str:
     """结构化 dict → Milvus 布尔表达式。
 
@@ -95,6 +107,20 @@ def build_expression(filter: Filter | None) -> str:
     调用方写 `{"kb_id": "x"}`，换 Qdrant 时改的是这一个函数，
     而不是每一个调用点。
     """
+    if isinstance(filter, PublishedFilter):
+        legacy = 'not (id like "v1:%")'
+        published = []
+        if filter.active:
+            sources = ", ".join(_quote(source) for source in filter.active)
+            legacy += f' and (not exists metadata["source_id"] or metadata["source_id"] not in [{sources}])'
+            versions = ", ".join(
+                _quote(revision) for revision in filter.active.values()
+            )
+            published = [
+                f'(id like "v1:%" and metadata["document_revision"] in [{versions}])'
+            ]
+        visible = " or ".join([f"({legacy})", *published])
+        return _combine(visible, build_expression(dict(filter)))
     if not filter:
         return ""
     clauses: list[str] = []
@@ -429,7 +455,12 @@ class MilvusStore(BaseVectorStore):
             }
             for record in records
         ]
-        await self._async.upsert(self._name(kb_id), rows)
+        receipt = await self._async.upsert(self._name(kb_id), rows)
+        if any(record.id.startswith("v1:") for record in records) and (
+            receipt["upsert_count"] != len(records)
+            or set(receipt["ids"]) != {record.id for record in records}
+        ):
+            raise RuntimeError("Milvus 未确认全部版本物理块")
         return [record.id for record in records]
 
     async def adelete(
@@ -454,7 +485,9 @@ class MilvusStore(BaseVectorStore):
 
         # Milvus 的 delete 不返回准确条数，先查出真正会被删的主键。
         # 直接信它的 delete_count 会让契约里"删除不存在的 id 返回 0"失效。
-        matched = await self._async.query(name, filter=expression, output_fields=[_ID])
+        matched = await self._async.query(
+            name, filter=expression, output_fields=[_ID], consistency_level="Strong"
+        )
         keys = [row[_ID] for row in matched]
         if not keys:
             return 0
@@ -482,6 +515,7 @@ class MilvusStore(BaseVectorStore):
             limit=top_k,
             filter=build_expression(filter),
             output_fields=[_TEXT, _METADATA],
+            **_read_options(filter),
         )
         hits = [
             SearchHit(
@@ -518,6 +552,7 @@ class MilvusStore(BaseVectorStore):
             limit=top_k,
             filter=build_expression(filter),
             output_fields=[_TEXT, _METADATA],
+            **_read_options(filter),
         )
         hits = [
             SearchHit(
@@ -537,6 +572,7 @@ class MilvusStore(BaseVectorStore):
             self._name(kb_id),
             filter=build_expression(filter),
             output_fields=["count(*)"],
+            **_read_options(filter),
         )
         return int(rows[0]["count(*)"]) if rows else 0
 
