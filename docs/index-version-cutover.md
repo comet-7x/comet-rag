@@ -1,6 +1,11 @@
 # 索引版本切换与回滚
 
-适用于服务生成的 PostgreSQL + Milvus 索引。依赖 revision 仓储迁移 `6c31f4e2a9d7`。默认 `backends.index_versions: off` 沿用原路径。以下命令使用部署自身的认证和配置。先在隔离副本演练。
+适用于服务生成的 PostgreSQL + Milvus 索引。依赖 revision 仓储迁移 `6c31f4e2a9d7`。省略版本开关时沿用原路径。显式关闭可使用以下 YAML。操作命令使用部署自身的认证和配置，请先在隔离副本演练。
+
+```yaml
+backends:
+  index_versions: "off"
+```
 
 ```text
 任务认领 → 为 KB/source 预留 generation → 分批写不可复用的物理键 → READY

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from uuid import uuid4
 
 import pytest
+from docx import Document
 
 from comet_rag.composition.index_maintenance import purge_index
 from comet_rag.engines.pipelines import PipelineConfig, PipelineHooks
@@ -13,6 +15,7 @@ from comet_rag.infrastructure.persistence.knowledge_base.postgres import (
     PostgresKnowledgeBaseRepository,
 )
 from comet_rag.infrastructure.persistence.task_store.postgres import PostgresTaskStore
+from comet_rag.infrastructure.sources import LocalLoader
 from comet_rag.infrastructure.task_execution.arq import ArqExecutor
 from comet_rag.ports import VectorRecord
 from comet_rag.ports.document_store import (
@@ -31,7 +34,7 @@ from comet_rag.services.ingestion import (
 )
 from comet_rag.services.knowledge_base import KnowledgeBaseService, KnowledgeBaseSpec
 from comet_rag.services.retrieval import RetrievalService, SearchMode, SearchQuery
-from comet_rag.tasks import TaskService, TaskStatus
+from comet_rag.tasks import InProcessExecutor, TaskService, TaskStatus
 from comet_rag.tasks.runner import TaskCancelled, unregister
 from comet_rag.tasks.store import TaskLeaseLost
 from tests.contracts.support import wait_for_terminal
@@ -264,7 +267,8 @@ async def finish(tasks, claim, key):
     )
 
 
-async def test_publication_contention_and_rollback(version_stores):
+@pytest.mark.parametrize("winner_texts", [["three"], []], ids=["one-chunk", "empty"])
+async def test_publication_contention_and_rollback(version_stores, winner_texts):
     docs, tasks, vectors, knowledge, kb = version_stores
     source = "same"
     first, k1 = await reserve(docs, tasks, kb, source, ["one"])
@@ -274,7 +278,7 @@ async def test_publication_contention_and_rollback(version_stores):
     stale, k2 = await reserve(docs, tasks, kb, source, ["stale"])
     await write_revision(vectors, k2, ["stale"])
     await docs.amark_ready(k2)
-    winner, k3 = await reserve(docs, tasks, kb, source, ["three"])
+    winner, k3 = await reserve(docs, tasks, kb, source, winner_texts)
     # 两个在途版本；即使较早的 worker 先返回，也不能越过后续版本的预留。
     with pytest.raises(RevisionConflict):
         await finish(tasks, stale, k2)
@@ -282,7 +286,7 @@ async def test_publication_contention_and_rollback(version_stores):
     with pytest.raises(RevisionNotReady):
         await finish(tasks, winner, k3)
     assert await docs.aactive_sources(kb) == {source: k1.revision_id}
-    await write_revision(vectors, k3, ["three"])
+    await write_revision(vectors, k3, winner_texts)
     await docs.amark_ready(k3)
 
     # 模拟事务内完成指针切换后，本地持久化失败。任务回执和指针一起回滚。
@@ -310,11 +314,19 @@ async def test_publication_contention_and_rollback(version_stores):
         await docs.arollback_index(k3)
 
 
-async def test_cancellation_and_reused_worker_cannot_publish(version_stores):
+@pytest.mark.parametrize("texts", [["old"], []], ids=["one-chunk", "empty"])
+async def test_cancellation_and_reused_worker_cannot_publish(version_stores, texts):
     docs, tasks, vectors, _, kb = version_stores
-    old, key = await reserve(docs, tasks, kb, "source", ["old"])
-    await write_revision(vectors, key, ["old"])
+    old, key = await reserve(docs, tasks, kb, "source", texts)
+    await write_revision(vectors, key, texts)
     await docs.amark_ready(key)
+    other = await tasks.create(INGEST_KIND)
+    wrong_claim = await tasks.transition(
+        other.task_id, TaskStatus.RUNNING, worker_id="same"
+    )
+    with pytest.raises(RevisionConflict):
+        await finish(tasks, wrong_claim, key)
+    assert (await tasks.require(other.task_id)).status is TaskStatus.RUNNING
     await tasks.transition(old.task_id, TaskStatus.CANCELLING)
     with pytest.raises(TaskCancelled):
         await finish(tasks, old, key)
@@ -441,3 +453,123 @@ async def test_retired_key_replay_and_scope(version_stores, model):
             assert len({h.id for h in hits.chunks}) == len(want)
     finally:
         await knowledge.delete(other)
+
+
+async def test_empty_docx_publishes_zero_and_preserves_previous_revision(
+    version_stores, model, tmp_path
+):
+    docs, tasks, vectors, knowledge, kb = version_stores
+    source = tmp_path / "sample.docx"
+    executor = InProcessExecutor(tasks)
+    service = TaskService(tasks, executor)
+    register_ingest_runner(
+        IngestRunner(
+            embedding_model=model,
+            vector_store=vectors,
+            knowledge_base=knowledge,
+            loader=LocalLoader(),
+            published_index=docs,
+        )
+    )
+    retrieval = RetrievalService(
+        embedding_model=model, vector_store=vectors, published_index=docs
+    )
+
+    async def submit():
+        task = await service.submit(INGEST_KIND, {"kb_id": kb, "source": str(source)})
+        return await wait_for_terminal(tasks, task.task_id, timeout=15)
+
+    async def counts():
+        detail = await knowledge.get(kb)
+        listed = next(row for row in await knowledge.list() if row.kb_id == kb)
+        return detail.chunk_count, listed.chunk_count
+
+    try:
+        doc = Document()
+        doc.add_paragraph("original text")
+        doc.save(source)
+        first = await submit()
+        assert first.status is TaskStatus.SUCCEEDED, first.error
+        source_id = first.result["source_id"]
+        source.write_bytes(b"invalid docx")
+        assert (await submit()).status is TaskStatus.FAILED
+        assert await docs.aactive_sources(kb) == {
+            source_id: first.result["index_revision"]
+        }
+
+        Document().save(source)
+        empty = await submit()
+        assert empty.status is TaskStatus.SUCCEEDED, empty.error
+        assert empty.result["chunk_count"] == 0
+        active = RevisionKey(kb, source_id, empty.result["index_revision"])
+        manifest = await docs.aindex_manifest(active)
+        assert manifest.status is RevisionStatus.ACTIVE and manifest.child_count == 0
+        assert (
+            manifest.task_id == empty.task_id
+            and active.revision_id != first.result["index_revision"]
+        )
+        assert await docs.aactive_sources(kb) == {source_id: active.revision_id}
+        assert (
+            await vectors.acount(kb, filter={"document_revision": active.revision_id})
+            == 0
+        )
+        assert (
+            await vectors.acount(
+                kb, filter={"document_revision": first.result["index_revision"]}
+            )
+            == 1
+        )
+        query = SearchQuery(kb_id=kb, query="original")
+        assert not (await retrieval.search(query)).chunks
+        assert await counts() == (0, 0)
+        await docs.arollback_index(active)
+        assert [hit.text for hit in (await retrieval.search(query)).chunks] == [
+            "original text"
+        ]
+        assert await counts() == (1, 1)
+    finally:
+        await executor.shutdown()
+        unregister(INGEST_KIND)
+
+
+@pytest.mark.parametrize("reader", ["detail", "list"])
+async def test_count_rechecks_publication_after_old_version_purge(
+    version_stores, monkeypatch, reader
+):
+    docs, tasks, vectors, knowledge, kb = version_stores
+
+    async def publish(texts):
+        claim, key = await reserve(docs, tasks, kb, "same", texts)
+        await write_revision(vectors, key, texts)
+        await docs.amark_ready(key)
+        await finish(tasks, claim, key)
+        return key
+
+    old = await publish(["old"])
+    acquired, release = asyncio.Event(), asyncio.Event()
+    original = vectors.acount
+
+    async def pause_first_count(kb_id, **kwargs):
+        if kb_id == kb and not acquired.is_set():
+            acquired.set()
+            await release.wait()
+        return await original(kb_id, **kwargs)
+
+    monkeypatch.setattr(vectors, "acount", pause_first_count)
+
+    async def count():
+        if reader == "detail":
+            return (await knowledge.get(kb)).chunk_count
+        return next(
+            row.chunk_count for row in await knowledge.list() if row.kb_id == kb
+        )
+
+    reading = asyncio.create_task(count())
+    try:
+        await asyncio.wait_for(acquired.wait(), 5)
+        await publish(["new one", "new two"])
+        await purge_index(docs, vectors, old)
+    finally:
+        release.set()
+        observed = await asyncio.wait_for(reading, 5)
+    assert observed == 2

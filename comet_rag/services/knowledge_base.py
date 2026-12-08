@@ -14,7 +14,8 @@ from comet_rag.ports.knowledge_base import (
     KnowledgeBaseExists,
     KnowledgeBaseRepository,
 )
-from comet_rag.ports.published_index import PublishedFilter, PublishedIndex
+from comet_rag.ports.published_index import PublishedIndex
+from comet_rag.services._published_read import read_published
 
 
 class KnowledgeBaseSpec(BaseModel):
@@ -153,9 +154,11 @@ class KnowledgeBaseService:
             if self._published is None:
                 count = await self._store.acount(kb.kb_id)
             else:
-                visible = await self._published.aactive_sources(kb.kb_id)
-                count = await self._store.acount(
-                    kb.kb_id, filter=PublishedFilter(None, visible)
+                count = await read_published(
+                    self._published,
+                    kb.kb_id,
+                    None,
+                    lambda visible: self._store.acount(kb.kb_id, filter=visible),
                 )
         except Exception as exc:  # noqa: BLE001 —— 统计失败不该让查询整个失败
             logger.warning(f"统计 kb={kb.kb_id} 的 chunk 数失败：{exc!r}")
