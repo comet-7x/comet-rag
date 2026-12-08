@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Any
+from weakref import WeakValueDictionary
 
 from comet_rag.core.logging import logger
 from comet_rag.core.time import Time
@@ -108,6 +112,26 @@ class TaskStore(ABC):
     @abstractmethod
     async def events(self, task_id: str, *, after_seq: int = 0) -> list[TaskEvent]: ...
 
+    @cached_property
+    def _claim_locks(self) -> WeakValueDictionary[str, asyncio.Lock]:
+        return WeakValueDictionary()
+
+    def _claim_lock(self, task_id: str) -> asyncio.Lock:
+        return self._claim_locks.setdefault(task_id, asyncio.Lock())
+
+    @asynccontextmanager
+    async def _hold_claim(self, task_id: str, timeout: float) -> AsyncIterator[Task]:
+        """同一任务的撤销或换代与外部收尾互斥；取消受理与续租仍可进行。"""
+        async with self._claim_lock(task_id):
+            yield await self.require(task_id)
+
+    async def _save_claim_change(
+        self, task: Task, expected_version: int, **options: Any
+    ) -> Task:
+        # 进程内默认实现。共享存储应在自身事务内与 _hold_claim 配对。
+        async with self._claim_lock(task.task_id):
+            return await self._save(task, expected_version, **options)
+
     # 模板方法（所有实现共用）
     async def create(
         self,
@@ -179,9 +203,17 @@ class TaskStore(ABC):
             self._check_version(task, expected_version)
             was_active = task.status.is_active
             old_beat = task.heartbeat_at
+            owner = (task.worker_id, task.attempts, task._claim_version, was_active)
             extra = mutate(task)
+            next_owner = (
+                task.worker_id,
+                task.attempts,
+                task._claim_version,
+                task.status.is_active,
+            )
+            save = self._save_claim_change if owner != next_owner else self._save
             try:
-                saved = await self._save(
+                saved = await save(
                     task,
                     expected_version=task.version,
                     bump=bump,
