@@ -34,6 +34,10 @@ class TaskBusy(RuntimeError):
     """对在跑的任务做了只能对静止任务做的操作（如 delete）。"""
 
 
+class TaskLeaseLost(RuntimeError):
+    """当前执行尝试已失去所有权，不得继续续租或执行。"""
+
+
 # 这些字段不许经 update() 改：status 必须走 transition()，其余是不可变身份
 _IMMUTABLE = frozenset({"task_id", "kind", "created_at", "version", "status"})
 

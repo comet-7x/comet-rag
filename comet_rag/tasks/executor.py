@@ -20,7 +20,7 @@ from .runner import (
     TaskContext,
     get_runner,
 )
-from .store import TaskStore, VersionConflict
+from .store import TaskLeaseLost, TaskStore, VersionConflict
 
 logger = logging.getLogger("app.task")
 
@@ -125,6 +125,7 @@ class StoreDrivenExecutor(TaskExecutor):
             ctx = TaskContext(
                 self._store, task_id, worker_id=self._worker_id, lane=self._lane
             )
+            ctx._claim_version = task.version + 1
             coro = runner(ctx)
             outcome = (
                 await asyncio.wait_for(coro, self._timeout)
@@ -138,6 +139,8 @@ class StoreDrivenExecutor(TaskExecutor):
             raise
         except TaskCancelled:
             await self._mark_cancelled(task_id, claimed=claimed)
+        except TaskLeaseLost:
+            logger.warning("任务 %s 已失去租约，停止本次执行", task_id)
         except Exception as exc:  # noqa: BLE001 —— runner 的任何异常都在这里收口
             await self._mark_failed(task_id, exc, claimed=claimed)
         finally:
