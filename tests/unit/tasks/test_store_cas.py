@@ -47,6 +47,7 @@ class _RacyStore(InMemoryTaskStore):
         *,
         bump: bool = True,
         stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ):
         self.save_calls += 1
         if self.remaining > 0:
@@ -56,7 +57,11 @@ class _RacyStore(InMemoryTaskStore):
                 current.version += 1
                 current.message = "别人抢先写的"
         return await super()._save(
-            task, expected_version, bump=bump, stale_before=stale_before
+            task,
+            expected_version,
+            bump=bump,
+            stale_before=stale_before,
+            preserve_heartbeat=preserve_heartbeat,
         )
 
 

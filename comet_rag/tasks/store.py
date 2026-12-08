@@ -19,7 +19,7 @@ from .models import (
     TaskStatus,
     new_task_id,
 )
-from .states import InvalidTransition, assert_transition
+from .states import InvalidTransition, TaskCancelled, assert_transition
 
 
 class TaskNotFound(LookupError):
@@ -70,9 +70,11 @@ class TaskStore(ABC):
         *,
         bump: bool = True,
         stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ) -> Task:
         """CAS 写入：版本不符抛 VersionConflict；成功则 version += 1。
 
+        preserve_heartbeat 要求保留写入瞬间的心跳；普通业务更新没有续租权限。
         回收传入 stale_before 时，存储须在同一写操作复验租约仍然过期。
         `bump=False` 用于**纯运维写入**（目前只有心跳）：它每隔几秒就要写一次，
         若也涨版本号，会把所有 runner 手里的 expected_version 撞失效，
@@ -182,19 +184,20 @@ class TaskStore(ABC):
         for _ in range(_CAS_RETRIES):
             task = await self.require(task_id)
             self._check_version(task, expected_version)
+            was_active = task.status.is_active
+            old_beat = task.heartbeat_at
             extra = mutate(task)
             try:
-                if stale_before is None:
-                    saved = await self._save(
-                        task, expected_version=task.version, bump=bump
-                    )
-                else:
-                    saved = await self._save(
-                        task,
-                        expected_version=task.version,
-                        bump=bump,
-                        stale_before=stale_before,
-                    )
+                saved = await self._save(
+                    task,
+                    expected_version=task.version,
+                    bump=bump,
+                    stale_before=stale_before,
+                    preserve_heartbeat=bump
+                    and was_active
+                    and task.status.is_active
+                    and task.heartbeat_at == old_beat,
+                )
             except VersionConflict as exc:
                 if expected_version is not None:
                     raise  # 调用方的版本假设，不能替它重试
@@ -207,6 +210,7 @@ class TaskStore(ABC):
         self, task_id: str, *, expected_version: int | None = None, **fields: Any
     ) -> Task:
         """改非状态字段。传 expected_version 即启用乐观锁。"""
+        self._check_fields(fields)
         return await self._update_guarded(
             task_id, expected_version=expected_version, **fields
         )
@@ -279,6 +283,7 @@ class TaskStore(ABC):
         expected_version: int | None = None,
         note: str | None = None,
         stale_before: datetime | None = None,
+        on_committed: Callable[[], None] | None = None,
         **fields: Any,
     ) -> Task:
         """transition 的内核：所有权与状态机守卫在每一轮 CAS 中一起复验。"""
@@ -326,6 +331,9 @@ class TaskStore(ABC):
         saved, frm = await self._cas(
             task_id, expected_version, mutate, stale_before=stale_before
         )
+        if on_committed is not None:
+            # 状态已提交。即使事件写失败，执行器也要用这次认领的身份收尾。
+            on_committed()
         await self._append_event(
             task_id,
             "transition",
@@ -352,6 +360,8 @@ class TaskStore(ABC):
                 or task.attempts != attempts
             ):
                 raise TaskLeaseLost(task_id)
+            if task.status is TaskStatus.CANCELLING:
+                raise TaskCancelled(task_id)
             task.heartbeat_at = Time.now()
 
         await self._cas(task_id, None, mutate, bump=False)
@@ -482,6 +492,7 @@ class TaskStore(ABC):
     # 阶段留痕
     async def enter_stage(self, task_id: str, stage: str, **fields: Any) -> Task:
         """进入新阶段：关掉上一条阶段记录，开一条新的。"""
+        self._check_fields(fields)
         return await self._enter_stage_guarded(task_id, stage, **fields)
 
     async def _enter_stage_guarded(

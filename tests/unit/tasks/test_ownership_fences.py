@@ -39,6 +39,7 @@ class TakeoverDuringSave(InMemoryTaskStore):
         *,
         bump: bool = True,
         stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ) -> Task:
         if self.armed is task.status:
             self.armed = None
@@ -47,7 +48,11 @@ class TakeoverDuringSave(InMemoryTaskStore):
                 task.task_id, worker_id="replacement", attempts=current.attempts + 1
             )
         return await super()._save(
-            task, expected_version, bump=bump, stale_before=stale_before
+            task,
+            expected_version,
+            bump=bump,
+            stale_before=stale_before,
+            preserve_heartbeat=preserve_heartbeat,
         )
 
 
@@ -177,6 +182,7 @@ async def test_explicit_cancel_recomputes_status_after_a_race(
         *,
         bump: bool = True,
         stale_before: datetime | None = None,
+        preserve_heartbeat: bool = False,
     ) -> Task:
         nonlocal raced
         if not raced:
@@ -189,7 +195,13 @@ async def test_explicit_cancel_recomputes_status_after_a_race(
                 await store.transition(
                     task.task_id, TaskStatus.SUCCEEDED, result="completed"
                 )
-        return await original_save(candidate, expected_version, bump=bump)
+        return await original_save(
+            candidate,
+            expected_version,
+            bump=bump,
+            stale_before=stale_before,
+            preserve_heartbeat=preserve_heartbeat,
+        )
 
     monkeypatch.setattr(store, "_save", save)
     try:
@@ -207,9 +219,10 @@ async def test_explicit_cancel_recomputes_status_after_a_race(
         await executor.shutdown()
 
 
-async def test_old_handoff_cleanup_does_not_cancel_a_new_claim_with_same_attempt() -> (
-    None
-):
+@pytest.mark.parametrize("separate_executor", [False, True])
+async def test_old_handoff_cleanup_does_not_cancel_a_new_claim_with_same_attempt(
+    separate_executor: bool,
+) -> None:
     store = InMemoryTaskStore()
     started, release = asyncio.Event(), asyncio.Event()
     next_job: asyncio.Task[None] | None = None
@@ -218,11 +231,14 @@ async def test_old_handoff_cleanup_does_not_cancel_a_new_claim_with_same_attempt
         async def _schedule_handoff(self, task_id: str, lane: str) -> None:
             nonlocal next_job
             # 模拟队列迅速认领下一段，同时上一段 job 在投递后被取消。
-            next_job = asyncio.create_task(self.execute(task_id))
+            next_job = asyncio.create_task(successor.execute(task_id))
             await started.wait()
             raise asyncio.CancelledError
 
     executor = OverlappingHandoff(store, worker_id="same-process")
+    successor = (
+        ArqExecutor(store, worker_id="same-process") if separate_executor else executor
+    )
 
     @register("fence-handoff-overlap")
     async def runner(ctx: TaskContext) -> Done | Handoff:
@@ -252,6 +268,8 @@ async def test_old_handoff_cleanup_does_not_cancel_a_new_claim_with_same_attempt
         if next_job is not None:
             await asyncio.wait_for(next_job, 1.0)
         await executor.shutdown()
+        if separate_executor:
+            await successor.shutdown()
         unregister("fence-handoff-overlap")
 
 
