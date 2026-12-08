@@ -106,6 +106,46 @@ class TaskStoreContract:
             "ours": True,
         }
 
+    @pytest.mark.parametrize("renew", [True, False])
+    async def test_reclaim_checks_lease_at_storage_write(
+        self, store: TaskStore, monkeypatch: pytest.MonkeyPatch, renew: bool
+    ) -> None:
+        task = await store.create("lease-race", max_attempts=2)
+        await store.transition(
+            task.task_id, TaskStatus.RUNNING, worker_id="live", attempts=1
+        )
+        stale = await store.update(
+            task.task_id, heartbeat_at=Time.now() - timedelta(minutes=5)
+        )
+        save = store._save
+        reached_write = False
+
+        async def interleave(
+            candidate: Task, expected_version: int, **kwargs: Any
+        ) -> Task:
+            nonlocal reached_write
+            if candidate.status is TaskStatus.PENDING:
+                reached_write = True
+                if renew:
+                    await store._renew_lease(task.task_id, "live", 1)
+                    renewed = await store.require(task.task_id)
+                    assert renewed.version == stale.version
+                    assert renewed.heartbeat_at != stale.heartbeat_at
+            return await save(candidate, expected_version, **kwargs)
+
+        monkeypatch.setattr(store, "_save", interleave)
+        recovered = await store.sweep_stale(timedelta(seconds=90))
+        assert reached_write
+        latest = await store.require(task.task_id)
+        if renew:
+            assert recovered == []
+            assert latest.status is TaskStatus.RUNNING
+            assert latest.worker_id == "live"
+            assert latest.heartbeat_at != stale.heartbeat_at
+        else:
+            assert recovered == [task.task_id]
+            assert latest.status is TaskStatus.PENDING
+
     async def test_reclaim_does_not_use_heartbeat_from_old_candidate(
         self,
         store: TaskStore,

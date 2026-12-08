@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 import pytest
 
@@ -39,7 +40,14 @@ class _RacyStore(InMemoryTaskStore):
         self.remaining = conflicts
         self.save_calls = 0
 
-    async def _save(self, task: Task, expected_version: int, *, bump: bool = True):
+    async def _save(
+        self,
+        task: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
+    ):
         self.save_calls += 1
         if self.remaining > 0:
             self.remaining -= 1
@@ -47,7 +55,9 @@ class _RacyStore(InMemoryTaskStore):
                 current = self._tasks[task.task_id]
                 current.version += 1
                 current.message = "别人抢先写的"
-        return await super()._save(task, expected_version, bump=bump)
+        return await super()._save(
+            task, expected_version, bump=bump, stale_before=stale_before
+        )
 
 
 async def test_transition_retries_when_someone_else_wrote_first() -> None:

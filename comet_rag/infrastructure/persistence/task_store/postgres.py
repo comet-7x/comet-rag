@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import delete, func, select, text, update
@@ -11,7 +12,12 @@ from comet_rag.core.time import Time
 from comet_rag.infrastructure.persistence.sql.models import TaskEventRow, TaskRow
 from comet_rag.infrastructure.persistence.sql.session import Database, affected_rows
 from comet_rag.tasks.models import Task, TaskEvent, TaskStatus
-from comet_rag.tasks.store import TaskNotFound, TaskStore, VersionConflict
+from comet_rag.tasks.store import (
+    TaskLeaseLost,
+    TaskNotFound,
+    TaskStore,
+    VersionConflict,
+)
 
 #: 这些字段在 Task 上是复杂结构，落库走 JSON 列。
 _JSON_FIELDS = ("request", "context", "result", "stage_history", "error")
@@ -98,7 +104,12 @@ class PostgresTaskStore(TaskStore):
             return _to_task(row) if row is not None else None
 
     async def _save(
-        self, task: Task, expected_version: int, *, bump: bool = True
+        self,
+        task: Task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
     ) -> Task:
         next_version = expected_version + 1 if bump else expected_version
         values = {**_to_columns(task), "version": next_version}
@@ -106,7 +117,7 @@ class PostgresTaskStore(TaskStore):
         async with self._db.transaction() as session:
             # 比较与写入必须在同一条语句里。分成"先查后写"会留出窗口，
             # 两个请求可能都读到同一个版本号、都认为自己该赢。
-            result = await session.execute(
+            stmt = (
                 update(TaskRow)
                 .where(
                     TaskRow.task_id == task.task_id,
@@ -114,12 +125,22 @@ class PostgresTaskStore(TaskStore):
                 )
                 .values(**values)
             )
+            if stale_before is not None:
+                stmt = stmt.where(
+                    func.coalesce(
+                        TaskRow.heartbeat_at, TaskRow.started_at, TaskRow.updated_at
+                    )
+                    < stale_before
+                )
+            result = await session.execute(stmt)
             if affected_rows(result) == 0:
                 # 没更新到：要么任务不存在，要么版本被别人改过。区分开来，
                 # 因为调用方对两者的处理完全不同（放弃 vs 重读后重试）。
                 current = await session.get(TaskRow, task.task_id)
                 if current is None:
                     raise TaskNotFound(task.task_id)
+                if stale_before is not None and current.version == expected_version:
+                    raise TaskLeaseLost(task.task_id)
                 raise VersionConflict(
                     f"任务 {task.task_id} 版本 {current.version} ≠ 期望 {expected_version}"
                 )

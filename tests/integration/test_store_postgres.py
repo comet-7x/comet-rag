@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import datetime
 
 import pytest
 from sqlalchemy import text
@@ -68,9 +69,18 @@ class _BarrierStore(PostgresTaskStore):
         super().__init__(database)
         self._barrier = barrier
 
-    async def _save(self, task, expected_version: int, *, bump: bool = True):
+    async def _save(
+        self,
+        task,
+        expected_version: int,
+        *,
+        bump: bool = True,
+        stale_before: datetime | None = None,
+    ):
         await self._barrier.wait()
-        return await super()._save(task, expected_version, bump=bump)
+        return await super()._save(
+            task, expected_version, bump=bump, stale_before=stale_before
+        )
 
 
 async def test_concurrent_writes_do_not_lose_updates(database: Database) -> None:
